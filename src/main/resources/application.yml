@@ -1,0 +1,34 @@
+spring:
+  application:
+    name: secure-ticketing-api
+  threads:
+    virtual:
+      enabled: true
+  datasource:
+    url: jdbc:h2:mem:ticketingdb;DB_CLOSE_DELAY=-1;MODE=PostgreSQL
+    driver-class-name: org.h2.Driver
+    username: sa
+    password:
+  h2:
+    console:
+      enabled: true
+      path: /h2-console
+  jpa:
+    hibernate:
+      ddl-auto: create-drop
+    open-in-view: false
+    properties:
+      hibernate:
+        "[format_sql]": true
+
+app:
+  jwt:
+    secret: dGhpc0lzQVRlc3RTZWNyZXRLZXlGb3JJTkdIdWJzVGlja2V0aW5nQVBJMjAyNiE=
+    access-token-expiration-ms: 900000 # 15 dk
+    refresh-token-expiration-ms: 604800000 # 7 gün
+  idempotency:
+    ttl-hours: 24
+
+springdoc:
+  swagger-ui:
+    path: /swagger-ui.html
