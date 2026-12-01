@@ -1,0 +1,14 @@
+package com.inghubs.ticketing.audit;
+
+public enum AuditAction {
+    USER_REGISTERED,
+    LOGIN_SUCCEEDED,
+    LOGIN_FAILED,
+    TOKEN_REFRESHED,
+    EVENT_CREATED,
+    EVENT_UPDATED,
+    EVENT_PUBLISHED,
+    RESERVATION_CREATED,
+    RESERVATION_CONFIRMED,
+    RESERVATION_CANCELLED
+}

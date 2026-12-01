@@ -12,7 +12,7 @@ public final class AuthDtos {
     public record RegisterRequest(
             @NotBlank @Email String email,
             @NotBlank @Size(min = 8, max = 72) String password,
-            Role role // Opsiyonel: boÅŸ gelirse CUSTOMER atanÄ±r (ADMIN dÄ±ÅŸarÄ±dan seÃ§ilemez)
+            Role role // optional: ORGANIZER or CUSTOMER (default); ADMIN can never be self-assigned
     ) {}
 
     public record LoginRequest(

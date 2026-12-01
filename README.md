@@ -1,141 +1,336 @@
-# Secure Ticketing API — Event-Driven Microservices Architecture
+# Secure Ticketing & Reservation API
 
 ![Java](https://img.shields.io/badge/Java-21-ED8B00?style=for-the-badge&logo=openjdk&logoColor=white)
-![Spring Boot](https://img.shields.io/badge/Spring_Boot-4-6DB33F?style=for-the-badge&logo=spring-boot&logoColor=white)
-![Spring Cloud Gateway](https://img.shields.io/badge/Spring_Cloud-Gateway-6DB33F?style=for-the-badge&logo=spring&logoColor=white)
-![Apache Kafka](https://img.shields.io/badge/Apache_Kafka-4.x_(KRaft)-231F20?style=for-the-badge&logo=apache-kafka&logoColor=white)
+![Spring Boot](https://img.shields.io/badge/Spring_Boot-4.2-6DB33F?style=for-the-badge&logo=spring-boot&logoColor=white)
+![Apache Kafka](https://img.shields.io/badge/Apache_Kafka-3.9_(KRaft)-231F20?style=for-the-badge&logo=apache-kafka&logoColor=white)
 ![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?style=for-the-badge&logo=postgresql&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-Compose-2496ED?style=for-the-badge&logo=docker&logoColor=white)
 
-High-concurrency, fault-tolerant event ticketing platform built with **Spring Boot 4**, **Spring Cloud Gateway**, **Apache Kafka (KRaft)**, and **PostgreSQL**, refactored from a modular monolith into isolated microservices.
+An event platform: organizers create and publish events, customers reserve seats.
+The non-negotiables are **no overselling**, **idempotent reservation requests**, and
+**JWT authentication with role-based authorization**.
+
+The system is split into four Spring Boot 4 services plus a shared library, using one
+database per service, a transactional outbox, and Kafka for synchronization between services.
 
 ---
 
-## Architecture Overview
+## Contents
 
-The system follows a **Database-per-Service** and **Transactional Outbox** pattern to guarantee eventual consistency, zero overbooking under high concurrency, and strict idempotency across distributed boundaries.
-
-### Service Topology & Request Flow
-
-1. **Client -> `api-gateway` (Port `8080`):** Single entry point routing all `/api/**` REST traffic to downstream microservices.
-2. **`auth-service` (Port `8081` / `authdb`):** Handles user registration, login, refresh token rotation, JWT signing (`ROLE_CUSTOMER`, `ROLE_ORGANIZER`, `ROLE_ADMIN`), and startup `DataSeeder`.
-3. **`event-service` (Port `8082` / `eventdb`):** Manages event creation, publishing, public catalog search, and local seat capacity projections (`availableSeats`).
-4. **`reservation-service` (Port `8083` / `reservationdb`):** Executes idempotent seat reservations, confirmations, cancellations, optimistic concurrency control, and transactional outbox event persistence.
-5. **Apache Kafka (KRaft Mode):** Streams `ticketing.event.lifecycle` and `ticketing.reservation.lifecycle` events asynchronously between `event-service` and `reservation-service`.
-6. **`common-core`:** Shared library containing `JwtTokenValidator`, `JwtAuthenticationFilter`, `UserPrincipal`, shared event DTOs (`TicketingEvents`), and unified exception models.
-
----
-
-## Core Engineering Patterns
-
-- **Zero-Overbooking Concurrency Control (`Optimistic Locking` + `@Retryable`):**
-  Locks the local `EventProjection` version (`OPTIMISTIC_FORCE_INCREMENT`) and retries transient `OptimisticLockingFailureException` conflicts with jittered backoff before enforcing strict seat bounds.
-- **Distributed Idempotency (`Idempotency-Key`):**
-  Every `POST /api/events/{id}/reservations` call requires an `Idempotency-Key` header, persisted in isolated `REQUIRES_NEW` transactions with SHA-256 request/response payload hashing in PostgreSQL (`TEXT`).
-- **Transactional Outbox & Eventual Consistency:**
-  Domain state changes and outbox rows are committed atomically within the same local database transaction, then relayed to Kafka to synchronize seat counts on creation, confirmation, and cancellation.
-- **Stateless JWT & RBAC Enforcement:**
-  `auth-service` issues signed JWTs; downstream services validate signatures independently via `common-core` and enforce method-level `@PreAuthorize` rules.
+1. [Quick start](#quick-start)
+2. [Seed users](#seed-users)
+3. [Architecture](#architecture)
+4. [Auth flow (with sample JWT)](#auth-flow)
+5. [API reference & OpenAPI](#api-reference)
+6. [Consistency: overselling & idempotency](#consistency)
+7. [Security controls](#security-controls)
+8. [Observability](#observability)
+9. [Testing](#testing)
+10. [Architecture decisions (ADRs)](#architecture-decisions)
 
 ---
 
-## Quick Start (Docker Compose)
+## Quick start
 
-### 1. Build and Start All Containers
+### Option A: Docker Compose (full stack: PostgreSQL + Kafka + 4 services)
 
 ```bash
 docker compose up -d --build
+docker compose ps          # all services become "healthy" within ~1 minute
 ```
 
-Verify that all 6 containers (`api-gateway`, `auth-service`, `event-service`, `reservation-service`, `kafka`, `postgres`) are up:
+The API is served through the gateway at **http://localhost:8080**.
+
+### Option B: Maven (local JVMs, in-memory H2)
+
+Requirements: JDK 21. Kafka is only needed for cross-service synchronization; for that part,
+start it with `docker compose up -d kafka`.
 
 ```bash
-docker compose ps
+./mvnw clean verify                                   # build + all tests + coverage
+./mvnw -pl auth-service spring-boot:run               # :8081
+./mvnw -pl event-service spring-boot:run              # :8082
+./mvnw -pl reservation-service spring-boot:run        # :8083
+./mvnw -pl api-gateway spring-boot:run                # :8080
 ```
 
-### 2. Default Seeded Accounts
+With no environment variables set, every service uses an in-memory H2 database and the
+development JWT secret.
+
+| Variable | Used by | Default |
+| :--- | :--- | :--- |
+| `SECURITY_JWT_SECRET` | all services (must be identical) | development key (**override in production**) |
+| `SPRING_DATASOURCE_URL` / `_USERNAME` / `_PASSWORD` | auth, event, reservation | in-memory H2 |
+| `SPRING_KAFKA_BOOTSTRAP_SERVERS` | event, reservation | `localhost:9092` |
+| `RATE_LIMIT_AUTH_PER_MINUTE` / `RATE_LIMIT_API_PER_MINUTE` | auth, event, reservation | `20` / `300` |
+
+---
+
+## Seed users
+
+Created at startup by `auth-service` ([DataSeeder](auth-service/src/main/java/com/inghubs/ticketing/auth/DataSeeder.java)):
 
 | Role | Email | Password |
 | :--- | :--- | :--- |
-| **Organizer** | `organizer@inghubs.com` | `Organizer123!` |
-| **Customer** | `customer@inghubs.com` | `Customer123!` |
+| ADMIN | `admin@inghubs.com` | `Admin123!` |
+| ORGANIZER | `organizer@inghubs.com` | `Organizer123!` |
+| CUSTOMER | `customer@inghubs.com` | `Customer123!` |
+
+Self-registration can create `CUSTOMER` (default) or `ORGANIZER` accounts. `ADMIN` can never be self-assigned.
 
 ---
 
-## API Endpoints Reference
+## Architecture
 
-All requests are routed through the API Gateway at `http://localhost:8080`.
+```mermaid
+flowchart LR
+    C([Client]) --> GW[api-gateway :8080]
+    GW --> AUTH[auth-service :8081]
+    GW --> EV[event-service :8082]
+    GW --> RES[reservation-service :8083]
+    AUTH --- ADB[(authdb)]
+    EV --- EDB[(eventdb)]
+    RES --- RDB[(reservationdb)]
+    EV -- "outbox → ticketing.event.lifecycle" --> K{{Kafka}}
+    RES -- "outbox → ticketing.reservation.lifecycle" --> K
+    K -- "event projection (capacity, published)" --> RES
+    K -- "seat counter (availableSeats)" --> EV
+```
 
-### Authentication (`/api/auth`)
-- `POST /api/auth/register` — Register a new user
-- `POST /api/auth/login` — Authenticate and receive `accessToken` + `refreshToken`
-- `POST /api/auth/refresh` — Rotate access and refresh tokens
+| Module | Responsibility |
+| :--- | :--- |
+| `api-gateway` | Single entry point; routes `/api/**`, sets `X-Forwarded-For`, returns 503 JSON when a service is down. Does **not** authenticate (each service does: zero trust). |
+| `auth-service` | Users, BCrypt hashing, login, JWT issuing, refresh-token rotation, seed data. |
+| `event-service` | Event CRUD, publish, owner/admin rules, public discovery, `availableSeats` read model. |
+| `reservation-service` | Reservations, the oversell-critical section, `Idempotency-Key` handling, confirm and cancel. |
+| `common-core` | Shared JWT validation, stateless security chain, error model, audit log, rate limiter, outbox, OpenAPI config. |
 
-### Events (`/api/events`)
-- `GET /api/events/public` — List and filter published events (`?query=&from=&to=`)
-- `POST /api/events` — Create a draft event *(Requires `ORGANIZER` or `ADMIN`)*
-- `POST /api/events/{id}/publish` — Publish an event and broadcast lifecycle event to Kafka *(Requires `ORGANIZER` or `ADMIN`)*
+**Layering inside each service:** `Controller` (HTTP and `@PreAuthorize`) → `Service` (transactions
+and business rules) → `Repository` (JPA). Domain rules live on entities (`Reservation.confirm/cancel`,
+`Event.publish`). ArchUnit tests enforce that controllers never touch repositories, that services never
+depend on controllers, and that the shared module never depends on a service.
 
-### Reservations (`/api/events/{id}/reservations` & `/api/reservations`)
-- `POST /api/events/{id}/reservations` — Reserve seats *(Requires `CUSTOMER` or `ADMIN` + `Idempotency-Key` header)*
-- `POST /api/reservations/{id}/confirm` — Confirm a pending reservation
-- `POST /api/reservations/{id}/cancel` — Cancel a reservation and release seats back to the event pool via Kafka
+**Exception model:** every error, including 401, 403 and 429 produced by filters, uses one JSON shape:
 
----
-
-## End-to-End Verification Script (PowerShell)
-
-```powershell
-$gateway = "http://localhost:8080"
-
-# 1. Authenticate Organizer & Customer
-$orgLogin = Invoke-RestMethod -Uri "$gateway/api/auth/login" -Method Post -ContentType "application/json" -Body '{"email":"organizer@inghubs.com","password":"Organizer123!"}'
-$orgHeaders = @{ Authorization = "Bearer $($orgLogin.accessToken)" }
-
-$custLogin = Invoke-RestMethod -Uri "$gateway/api/auth/login" -Method Post -ContentType "application/json" -Body '{"email":"customer@inghubs.com","password":"Customer123!"}'
-$authHeader = @{ Authorization = "Bearer $($custLogin.accessToken)" }
-
-# 2. Create & Publish Event (Capacity: 10)
-$eventBody = @{
-    title    = "ING Hubs Tech Summit 2026"
-    venue    = "Istanbul Congress Center"
-    startsAt = (Get-Date).ToUniversalTime().AddDays(10).ToString("yyyy-MM-ddTHH:mm:ssZ")
-    endsAt   = (Get-Date).ToUniversalTime().AddDays(10).AddHours(4).ToString("yyyy-MM-ddTHH:mm:ssZ")
-    capacity = 10
-} | ConvertTo-Json
-
-$ev = Invoke-RestMethod -Uri "$gateway/api/events" -Method Post -Headers $orgHeaders -ContentType "application/json" -Body $eventBody
-Invoke-RestMethod -Uri "$gateway/api/events/$($ev.id)/publish" -Method Post -Headers $orgHeaders | Out-Null
-Start-Sleep -Seconds 2
-
-# 3. Reserve 4 Seats (Idempotent) & Confirm
-$idemHeaders = @{
-    Authorization     = "Bearer $($custLogin.accessToken)"
-    "Idempotency-Key" = [guid]::NewGuid().ToString()
+```json
+{
+  "timestamp": "2026-12-01T10:15:30Z",
+  "status": 409,
+  "error": "Conflict",
+  "message": "Insufficient seats available. Requested: 4, Available: 3",
+  "path": "/api/events/7b1e.../reservations",
+  "validationErrors": null
 }
-$res1 = Invoke-RestMethod -Uri "$gateway/api/events/$($ev.id)/reservations" -Method Post -Headers $idemHeaders -ContentType "application/json" -Body '{"seats":4}'
-$res2 = Invoke-RestMethod -Uri "$gateway/api/events/$($ev.id)/reservations" -Method Post -Headers $idemHeaders -ContentType "application/json" -Body '{"seats":4}'
-Write-Host "Idempotency Verified (Same ID): $($res1.id -eq $res2.id)"
+```
 
-Invoke-RestMethod -Uri "$gateway/api/reservations/$($res1.id)/confirm" -Method Post -Headers $authHeader | Out-Null
-Start-Sleep -Seconds 2
+| Status | Cause |
+| :--- | :--- |
+| 400 | Bean validation (`validationErrors` filled), malformed JSON, missing `Idempotency-Key`, bad parameter |
+| 401 | Missing, invalid, expired or wrong-type token; wrong credentials |
+| 403 | Authenticated, but wrong role or not the owner |
+| 404 | Unknown event or reservation |
+| 409 | Business rule (sold out, unpublished, already published, cancelled reservation) or concurrent update |
+| 429 | Rate limit exceeded (`Retry-After` header set) |
+| 500 | Unexpected; logged server-side, no details leaked |
 
-$mid = (Invoke-RestMethod -Uri "$gateway/api/events/public" -Method Get) | Where-Object { $_.id -eq $ev.id }
-Write-Host "After Confirmation -> Capacity: $($mid.capacity) | AvailableSeats: $($mid.availableSeats)"
+---
 
-# 4. Cancel Reservation & Verify Seat Recovery
-Invoke-RestMethod -Uri "$gateway/api/reservations/$($res1.id)/cancel" -Method Post -Headers $authHeader | Out-Null
-Start-Sleep -Seconds 2
+## Auth flow
 
-$final = (Invoke-RestMethod -Uri "$gateway/api/events/public" -Method Get) | Where-Object { $_.id -eq $ev.id }
-Write-Host "After Cancellation -> Capacity: $($final.capacity) | AvailableSeats: $($final.availableSeats)"
+```mermaid
+sequenceDiagram
+    participant C as Client
+    participant A as auth-service
+    participant S as event / reservation service
+    C->>A: POST /api/auth/login {email, password}
+    A->>A: BCrypt verify, audit LOGIN_SUCCEEDED / LOGIN_FAILED
+    A-->>C: accessToken (15 min) + refreshToken (7 days, stored server-side)
+    C->>S: Authorization: Bearer <accessToken>
+    S->>S: verify HS384 signature + exp + type=ACCESS locally (no call to auth)
+    S-->>C: 200 / 403 (role or ownership)
+    C->>A: POST /api/auth/refresh {refreshToken}
+    A->>A: verify type=REFRESH, not revoked → revoke it (rotation)
+    A-->>C: new accessToken + new refreshToken
+```
+
+**Sample access token** (signed with the development secret; decode it at jwt.io):
+
+```
+eyJhbGciOiJIUzM4NCJ9.eyJzdWIiOiIzZjFjMmE5ZS04YjdkLTRjNmUtOWExZi0yYjNjNGQ1ZTZmNzAiLCJlbWFpbCI6Im9yZ2FuaXplckBpbmdodWJzLmNvbSIsInJvbGVzIjpbIk9SR0FOSVpFUiJdLCJ0eXBlIjoiQUNDRVNTIiwiaWF0IjoxNzk2MTEyMDAwLCJleHAiOjE3OTYxMTI5MDB9.i6svc4w4bI_v-8xxGEiJxzPCJbm-sB_MltOlNaBUT8a_AHwpVjc0DrbuQS0bmnA0
+```
+
+```json
+// header
+{ "alg": "HS384" }
+// payload
+{
+  "sub": "3f1c2a9e-8b7d-4c6e-9a1f-2b3c4d5e6f70",
+  "email": "organizer@inghubs.com",
+  "roles": ["ORGANIZER"],
+  "type": "ACCESS",
+  "iat": 1796112000,
+  "exp": 1796112900
+}
+```
+
+A refresh token carries only `sub`, a unique `jti` and `"type": "REFRESH"`. Services reject it as a
+bearer token, and `/refresh` rejects access tokens, so the two token kinds cannot be swapped.
+
+```bash
+# Login
+curl -s -X POST localhost:8080/api/auth/login -H 'Content-Type: application/json' \
+     -d '{"email":"organizer@inghubs.com","password":"Organizer123!"}'
+
+# Register (role is optional: CUSTOMER by default, ORGANIZER allowed, ADMIN ignored)
+curl -s -X POST localhost:8080/api/auth/register -H 'Content-Type: application/json' \
+     -d '{"email":"new@example.com","password":"Str0ngPass!","role":"ORGANIZER"}'
+
+# Refresh (rotates: the old refresh token is revoked)
+curl -s -X POST localhost:8080/api/auth/refresh -H 'Content-Type: application/json' \
+     -d '{"refreshToken":"<refreshToken>"}'
 ```
 
 ---
 
-## Tech Stack
+## API reference
 
-- **Language & Framework:** Java 21, Spring Boot 4, Spring Cloud Gateway, Spring Security, Spring Data JPA, Spring Retry (`@Retryable`)
-- **Messaging & Streaming:** Apache Kafka 4.x (KRaft mode — ZooKeeper-free)
-- **Database:** PostgreSQL 16 (`authdb`, `eventdb`, `reservationdb`)
-- **Build & Containerization:** Maven Multi-Module, Multi-Stage Docker Builds, Docker Compose
+All endpoints are reached through `http://localhost:8080`.
+
+| Method & path | Who | Notes |
+| :--- | :--- | :--- |
+| `POST /api/auth/register` | public | 201 + tokens; 409 for a duplicate email |
+| `POST /api/auth/login` | public | 401 for wrong credentials (same message whether or not the email exists) |
+| `POST /api/auth/refresh` | public | rotation; a reused refresh token gets 401 |
+| `POST /api/events` | ORGANIZER, ADMIN | creates a **draft** owned by the caller |
+| `PUT /api/events/{id}` | owner ORGANIZER, ADMIN | capacity cannot drop below reserved seats (409) |
+| `POST /api/events/{id}/publish` | owner ORGANIZER, ADMIN | one-way; publishing twice gets 409 |
+| `GET /api/events?ownerId=` | authenticated | ADMIN sees all; others see published events plus their own drafts |
+| `GET /api/events/public?from=&to=&q=` | public | published only; ISO-8601 instants; `q` matches title or venue |
+| `POST /api/events/{id}/reservations` | CUSTOMER, ADMIN | **`Idempotency-Key` header required**; creates a `PENDING` reservation |
+| `POST /api/reservations/{id}/confirm` | reservation owner, ADMIN | `PENDING → CONFIRMED`; idempotent |
+| `POST /api/reservations/{id}/cancel` | reservation owner, ADMIN | releases seats; idempotent (seats are released once) |
+
+**OpenAPI / Swagger UI** (each service documents its own endpoints; "Authorize" accepts the bearer token):
+
+| Service | Swagger UI | OpenAPI JSON |
+| :--- | :--- | :--- |
+| auth | http://localhost:8081/swagger-ui.html | http://localhost:8081/v3/api-docs |
+| event | http://localhost:8082/swagger-ui.html | http://localhost:8082/v3/api-docs |
+| reservation | http://localhost:8083/swagger-ui.html | http://localhost:8083/v3/api-docs |
+
+Static snapshots of the specs are committed in [docs/openapi/](docs/openapi/). A Postman collection
+is in [postman/](postman/).
+
+---
+
+## Consistency
+
+### No overselling (ADR-003)
+
+```text
+BEGIN
+  SELECT event_projection WITH OPTIMISTIC_FORCE_INCREMENT   -- version bumped at commit
+  reserved = SUM(seats) WHERE status IN (PENDING, CONFIRMED)
+  if requested > capacity - reserved → 409
+  INSERT reservation, INSERT outbox row, INSERT audit row
+COMMIT  -- two transactions that counted the same free seats cannot both commit
+```
+
+The losing transaction gets an optimistic lock failure and is retried (`@Retryable`, up to 10 times
+with jitter), recounting with fresh data. No row lock is held while the request runs.
+
+*Verified:* 40 threads racing for 10 seats sell exactly 10. With the lock removed, the same test
+sells 60 seats and fails, so the test genuinely detects overselling.
+
+### Idempotent reservations (ADR-004)
+
+- The key is scoped to **user + event**, so two users cannot collide on a key.
+- The key is claimed in its own committed transaction; a unique constraint lets exactly one of
+  several concurrent duplicates win.
+- Same key and same payload: the stored response is replayed and no new reservation is created.
+- Same key and a different payload: **409**. Duplicate while the original is still running: **409**.
+- If the original request failed, the key is released, so retrying with the same key is safe.
+- Keys expire after 24 h (`app.idempotency.ttl-hours`).
+
+### Cross-service consistency (ADR-002)
+
+Every state change and its domain event are committed in **one local transaction** (transactional
+outbox), then relayed to Kafka (at-least-once, ordered per event id). Consumers are idempotent:
+the event projection is a full-state upsert, and the seat counter deduplicates on
+`reservationId:status`. Reservation-service validates against its **own** projection, so booking
+never needs a synchronous call to event-service.
+
+---
+
+## Security controls
+
+| Control | Implementation |
+| :--- | :--- |
+| Password storage | BCrypt (cost 12). A dummy hash comparison on unknown emails prevents user enumeration by timing. |
+| Tokens | HS384 JWT; 15 min access token; 7-day refresh token stored server-side, rotated on use; `type` claim enforced on both sides. |
+| Authorization | URL rules plus method security (`@PreAuthorize`); ownership checks for events (`@eventSecurity.isOwner`) and reservations. |
+| Draft confidentiality | Drafts are visible only to their owner and admins. |
+| Rate limiting | Token bucket per client IP: 20/min on `/api/auth/**` (brute-force protection), 300/min on other routes. Returns 429 with `Retry-After` and `X-RateLimit-*` headers. |
+| Audit log | `audit_logs` (actorId, action, resourceType, resourceId, ip, userAgent, createdAt) for register, login success/failure, refresh, event create/update/publish, reservation create/confirm/cancel. Written in the business transaction, so a rolled-back action leaves no audit row. |
+| Transport & headers | Stateless (no session); CSRF is disabled because tokens travel in a header, not a cookie. |
+| Containers | Runtime images run as a non-root user. |
+
+---
+
+## Observability
+
+- **Actuator** on every service: `/actuator/health` (with liveness/readiness probes), `/actuator/info`, `/actuator/metrics`.
+  Health and info are public; metrics require authentication. Docker Compose health checks use `/actuator/health`.
+- **Structured errors** with request path; unexpected errors are logged with a stack trace.
+- **Audit trail** in each service's database.
+
+---
+
+## Testing
+
+```bash
+./mvnw clean verify          # 131 tests; JaCoCo reports in <module>/target/site/jacoco/index.html
+```
+
+Line coverage: auth 96%, event 96%, reservation 90%, **80% overall**. JaCoCo counts each module
+separately, so shared code exercised only by service tests (error handler, outbox) does not count
+toward `common-core`'s own 59%.
+
+| Kind | Where | What |
+| :--- | :--- | :--- |
+| Unit | `TokenBucketTest`, `RateLimitFilterTest`, `JwtTokenValidatorTest`, `AuthServiceTest`, `ReservationTest`, `EventTest`, `ReservationServiceTest`, ... | Domain rules, token validation (expired, forged, wrong type), rate-limit maths, auth rules |
+| Integration (H2) | `AuthApiIntegrationTest`, `EventApiIntegrationTest`, `ReservationApiIntegrationTest` | Full HTTP + security chain + JPA, outbox and audit side effects |
+| Concurrency | `ReservationConcurrencyIntegrationTest` | 40 threads / 10 seats; multi-seat requests; 15 concurrent duplicates sharing one `Idempotency-Key` |
+| Security / RBAC | in the integration tests | 401 vs 403, role matrix, ownership, refresh token used as access token, brute-force 429 |
+| Messaging | `ReservationEventConsumerIntegrationTest` | Redelivered Kafka messages are applied once; poison message is skipped |
+| Architecture | `*ArchitectureTest` (ArchUnit) | Layering, shared module independence, constructor injection only |
+| Load | [`load-test/k6-spike-test.js`](load-test/k6-spike-test.js) | Spike test against the running stack |
+
+---
+
+## Architecture decisions
+
+| ADR | Decision |
+| :--- | :--- |
+| [001](docs/adr/001-microservices-decomposition.md) | Microservices with a database per service |
+| [002](docs/adr/002-transactional-outbox-kafka.md) | Transactional outbox + idempotent consumers |
+| [003](docs/adr/003-optimistic-locking-concurrency.md) | Optimistic force-increment locking + retry for overselling |
+| [004](docs/adr/004-distributed-idempotency.md) | Idempotency-Key semantics |
+| [005](docs/adr/005-security-rate-limiting-audit.md) | Stateless JWT, rate limiting and audit logging |
+
+### Known trade-offs
+
+- **Eventual consistency between services.** A newly published event becomes bookable once its
+  Kafka message is consumed (normally well under a second). `availableSeats` in event-service is a
+  read model and may lag briefly; the authoritative check always happens in reservation-service.
+- **In-memory rate limiting** is per instance. With several replicas, move the buckets to Redis.
+- **One shared HMAC secret.** Simple to operate; an asymmetric key pair (RS256 + JWKS) would let
+  services verify tokens without being able to sign them.
+
+---
+
+## Tech stack
+
+Java 21 · Spring Boot 4.2 (Web MVC, Security, Data JPA, Validation, Actuator) · Spring Framework
+`@Retryable` · Spring Kafka · JJWT 0.12 · springdoc-openapi 3 · PostgreSQL 16 / H2 · Apache Kafka 3.9
+(KRaft) · JUnit 5, Mockito, AssertJ, ArchUnit, JaCoCo · k6 · Docker Compose

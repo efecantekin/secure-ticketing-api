@@ -1,0 +1,61 @@
+{
+  "properties": [
+    {
+      "name": "security.jwt.secret",
+      "type": "java.lang.String",
+      "description": "Base64-encoded HMAC-SHA key shared by all services to sign and verify JWTs. Override SECURITY_JWT_SECRET outside local development."
+    },
+    {
+      "name": "security.jwt.access-token-expiration-ms",
+      "type": "java.lang.Long",
+      "description": "Access token lifetime in milliseconds (auth-service)."
+    },
+    {
+      "name": "security.jwt.refresh-token-expiration-ms",
+      "type": "java.lang.Long",
+      "description": "Refresh token lifetime in milliseconds (auth-service)."
+    },
+    {
+      "name": "app.rate-limit.enabled",
+      "type": "java.lang.Boolean",
+      "defaultValue": true,
+      "description": "Enables per-client rate limiting of /api/** requests."
+    },
+    {
+      "name": "app.rate-limit.auth-requests-per-minute",
+      "type": "java.lang.Integer",
+      "defaultValue": 20,
+      "description": "Requests per minute per client IP allowed on /api/auth/**."
+    },
+    {
+      "name": "app.rate-limit.api-requests-per-minute",
+      "type": "java.lang.Integer",
+      "defaultValue": 300,
+      "description": "Requests per minute per client IP allowed on other /api/** routes."
+    },
+    {
+      "name": "app.idempotency.ttl-hours",
+      "type": "java.lang.Long",
+      "defaultValue": 24,
+      "description": "How long a completed Idempotency-Key response is replayed."
+    },
+    {
+      "name": "app.openapi.server-url",
+      "type": "java.lang.String",
+      "defaultValue": "http://localhost:8080",
+      "description": "Server URL advertised in the OpenAPI document (the API gateway)."
+    },
+    {
+      "name": "outbox.enabled",
+      "type": "java.lang.Boolean",
+      "defaultValue": true,
+      "description": "Enables relaying outbox rows to Kafka."
+    },
+    {
+      "name": "outbox.poll-interval-ms",
+      "type": "java.lang.Long",
+      "defaultValue": 1000,
+      "description": "Delay between outbox relay polls."
+    }
+  ]
+}

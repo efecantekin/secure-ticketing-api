@@ -1,0 +1,15 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:eventdb-test;DB_CLOSE_DELAY=-1
+  kafka:
+    listener:
+      auto-startup: false
+
+# Outbox rows are still written (and asserted in tests); only the Kafka relay is off.
+outbox:
+  enabled: false
+
+app:
+  rate-limit:
+    auth-requests-per-minute: 100000
+    api-requests-per-minute: 100000

@@ -8,11 +8,18 @@ import java.util.Collection;
 import java.util.List;
 import java.util.UUID;
 
+/** Authenticated caller, rebuilt from access-token claims on every request (no session). */
 public record UserPrincipal(
         UUID id,
         String email,
         String role
 ) implements UserDetails {
+
+    public static final String ROLE_ADMIN = "ADMIN";
+
+    public boolean isAdmin() {
+        return ROLE_ADMIN.equals(role);
+    }
 
     @Override
     public Collection<? extends GrantedAuthority> getAuthorities() {

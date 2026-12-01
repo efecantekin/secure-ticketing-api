@@ -1,6 +1,12 @@
 package com.inghubs.ticketing.auth;
 
-import com.inghubs.ticketing.auth.dto.AuthDtos.*;
+import com.inghubs.ticketing.audit.AuditAction;
+import com.inghubs.ticketing.audit.AuditResourceType;
+import com.inghubs.ticketing.audit.AuditService;
+import com.inghubs.ticketing.auth.dto.AuthDtos.LoginRequest;
+import com.inghubs.ticketing.auth.dto.AuthDtos.RefreshRequest;
+import com.inghubs.ticketing.auth.dto.AuthDtos.RegisterRequest;
+import com.inghubs.ticketing.auth.dto.AuthDtos.TokenResponse;
 import com.inghubs.ticketing.common.BusinessConflictException;
 import io.jsonwebtoken.JwtException;
 import org.springframework.security.authentication.BadCredentialsException;
@@ -8,61 +14,86 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
+import java.util.Locale;
+import java.util.Optional;
 import java.util.Set;
-import java.util.UUID;
 
 @Service
 public class AuthService {
+
+    private static final String INVALID_CREDENTIALS = "Invalid email or password";
 
     private final UserRepository userRepository;
     private final RefreshTokenRepository refreshTokenRepository;
     private final PasswordEncoder passwordEncoder;
     private final JwtService jwtService;
+    private final AuditService auditService;
+    /** Compared against when the email is unknown, so response time does not reveal registered emails. */
+    private final String dummyPasswordHash;
 
     public AuthService(UserRepository userRepository,
                        RefreshTokenRepository refreshTokenRepository,
                        PasswordEncoder passwordEncoder,
-                       JwtService jwtService) {
+                       JwtService jwtService,
+                       AuditService auditService) {
         this.userRepository = userRepository;
         this.refreshTokenRepository = refreshTokenRepository;
         this.passwordEncoder = passwordEncoder;
         this.jwtService = jwtService;
+        this.auditService = auditService;
+        this.dummyPasswordHash = passwordEncoder.encode("timing-attack-mitigation");
     }
 
     @Transactional
     public TokenResponse register(RegisterRequest request) {
-        String normalizedEmail = request.email().toLowerCase().trim();
+        String normalizedEmail = normalize(request.email());
         if (userRepository.existsByEmail(normalizedEmail)) {
-            throw new BusinessConflictException("Email is already registered: " + normalizedEmail);
+            throw new BusinessConflictException("Email is already registered.");
         }
 
-        // GÃ¼venlik kuralÄ±: Self-register ile ADMIN olunamaz
+        // Self-registration can never grant ADMIN; anything other than ORGANIZER becomes CUSTOMER.
         Role assignedRole = (request.role() == Role.ORGANIZER) ? Role.ORGANIZER : Role.CUSTOMER;
 
         User user = new User(normalizedEmail, passwordEncoder.encode(request.password()), Set.of(assignedRole));
         user.updateLastLogin();
         userRepository.save(user);
 
+        auditService.record(user.getId(), AuditAction.USER_REGISTERED, AuditResourceType.USER, user.getId());
         return issueTokensForUser(user);
     }
 
-    @Transactional
+    /**
+     * Deliberately not one transaction: a failed login must still commit its audit record,
+     * so each write below runs in its own repository transaction.
+     */
     public TokenResponse login(LoginRequest request) {
-        User user = userRepository.findByEmail(request.email().toLowerCase().trim())
-                .orElseThrow(() -> new BadCredentialsException("Invalid email or password"));
+        Optional<User> candidate = userRepository.findByEmail(normalize(request.email()));
+        String hashToCheck = candidate.map(User::getPasswordHash).orElse(dummyPasswordHash);
+        boolean passwordMatches = passwordEncoder.matches(request.password(), hashToCheck);
 
-        if (!passwordEncoder.matches(request.password(), user.getPasswordHash())) {
-            throw new BadCredentialsException("Invalid email or password");
+        if (candidate.isEmpty() || !passwordMatches) {
+            Object actor = candidate.map(User::getId).orElse(null);
+            auditService.record(actor, AuditAction.LOGIN_FAILED, AuditResourceType.USER, actor);
+            throw new BadCredentialsException(INVALID_CREDENTIALS);
         }
 
+        User user = candidate.get();
         user.updateLastLogin();
         userRepository.save(user);
 
+        auditService.record(user.getId(), AuditAction.LOGIN_SUCCEEDED, AuditResourceType.USER, user.getId());
         return issueTokensForUser(user);
     }
 
+    /** Refresh-token rotation: the presented token is revoked and a new pair is issued. */
     @Transactional
     public TokenResponse refresh(RefreshRequest request) {
+        try {
+            jwtService.parseRefreshToken(request.refreshToken());
+        } catch (JwtException | IllegalArgumentException e) {
+            throw new BadCredentialsException("Malformed or invalid refresh token");
+        }
+
         RefreshToken storedToken = refreshTokenRepository.findByToken(request.refreshToken())
                 .orElseThrow(() -> new BadCredentialsException("Invalid refresh token"));
 
@@ -70,20 +101,13 @@ public class AuthService {
             throw new BadCredentialsException("Refresh token is expired or revoked");
         }
 
-        try {
-            jwtService.parseAndValidate(request.refreshToken());
-        } catch (JwtException e) {
-            throw new BadCredentialsException("Malformed or invalid refresh token");
-        }
-
-        // Refresh Token Rotation: Eski token'Ä± iptal et, yenisini Ã¼ret
         storedToken.revoke();
         refreshTokenRepository.save(storedToken);
 
-        UUID userId = storedToken.getUserId();
-        User user = userRepository.findById(userId)
+        User user = userRepository.findById(storedToken.getUserId())
                 .orElseThrow(() -> new BadCredentialsException("User not found"));
 
+        auditService.record(user.getId(), AuditAction.TOKEN_REFRESHED, AuditResourceType.USER, user.getId());
         return issueTokensForUser(user);
     }
 
@@ -91,12 +115,11 @@ public class AuthService {
         String accessToken = jwtService.generateAccessToken(user);
         String refreshTokenValue = jwtService.generateRefreshToken(user);
 
-        RefreshToken refreshToken = new RefreshToken(
+        refreshTokenRepository.save(new RefreshToken(
                 refreshTokenValue,
                 user.getId(),
                 jwtService.getRefreshTokenExpiryInstant()
-        );
-        refreshTokenRepository.save(refreshToken);
+        ));
 
         return new TokenResponse(
                 accessToken,
@@ -107,5 +130,9 @@ public class AuthService {
                 user.getEmail(),
                 user.getRoles()
         );
+    }
+
+    private static String normalize(String email) {
+        return email.trim().toLowerCase(Locale.ROOT);
     }
 }

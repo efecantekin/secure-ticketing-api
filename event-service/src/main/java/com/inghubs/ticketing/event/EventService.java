@@ -1,149 +1,159 @@
 package com.inghubs.ticketing.event;
 
-import com.fasterxml.jackson.core.JsonProcessingException;
-import com.fasterxml.jackson.databind.ObjectMapper;
+import com.inghubs.ticketing.audit.AuditAction;
+import com.inghubs.ticketing.audit.AuditResourceType;
+import com.inghubs.ticketing.audit.AuditService;
 import com.inghubs.ticketing.common.BusinessConflictException;
 import com.inghubs.ticketing.common.ResourceNotFoundException;
 import com.inghubs.ticketing.event.dto.EventDtos.EventRequest;
 import com.inghubs.ticketing.event.dto.EventDtos.EventResponse;
-import com.inghubs.ticketing.event.outbox.OutboxEvent;
-import com.inghubs.ticketing.event.outbox.OutboxEventRepository;
 import com.inghubs.ticketing.events.TicketingEvents;
 import com.inghubs.ticketing.events.TicketingEvents.EventSyncedPayload;
+import com.inghubs.ticketing.outbox.OutboxWriter;
+import com.inghubs.ticketing.security.UserPrincipal;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
 import java.util.List;
+import java.util.Map;
 import java.util.UUID;
+import java.util.stream.Collectors;
 
+/**
+ * Event lifecycle. Authorization (role and ownership) is enforced in the controller with
+ * {@code @PreAuthorize}; this class enforces business rules and publishes every change to
+ * reservation-service through the outbox.
+ */
 @Service
 public class EventService {
 
     private final EventRepository eventRepository;
     private final EventSeatProjectionRepository seatProjectionRepository;
-    private final OutboxEventRepository outboxEventRepository;
-    private final ObjectMapper objectMapper;
+    private final OutboxWriter outboxWriter;
+    private final AuditService auditService;
 
-    public EventService(
-            EventRepository eventRepository,
-            EventSeatProjectionRepository seatProjectionRepository,
-            OutboxEventRepository outboxEventRepository,
-            ObjectMapper objectMapper
-    ) {
+    public EventService(EventRepository eventRepository,
+                        EventSeatProjectionRepository seatProjectionRepository,
+                        OutboxWriter outboxWriter,
+                        AuditService auditService) {
         this.eventRepository = eventRepository;
         this.seatProjectionRepository = seatProjectionRepository;
-        this.outboxEventRepository = outboxEventRepository;
-        this.objectMapper = objectMapper;
+        this.outboxWriter = outboxWriter;
+        this.auditService = auditService;
     }
 
     @Transactional
-    public EventResponse createEvent(UUID ownerId, EventRequest request) {
+    public EventResponse createEvent(EventRequest request, UserPrincipal principal) {
         validateDates(request.startsAt(), request.endsAt());
-        Event event = new Event(
-                ownerId,
+        Event event = eventRepository.save(new Event(
+                principal.id(),
                 request.title(),
                 request.venue(),
                 request.startsAt(),
                 request.endsAt(),
                 request.capacity()
-        );
-        Event saved = eventRepository.save(event);
-        enqueueOutbox(saved);
-        return toResponse(saved, 0);
+        ));
+        enqueueOutbox(event);
+        auditService.record(principal.id(), AuditAction.EVENT_CREATED, AuditResourceType.EVENT, event.getId());
+        return EventResponse.from(event, 0);
     }
 
     @Transactional
-    public EventResponse updateEvent(UUID eventId, EventRequest request) {
+    public EventResponse updateEvent(UUID eventId, EventRequest request, UserPrincipal principal) {
         validateDates(request.startsAt(), request.endsAt());
-        Event event = eventRepository.findById(eventId)
-                .orElseThrow(() -> new ResourceNotFoundException("Event not found: " + eventId));
+        Event event = findEvent(eventId);
 
-        int reservedSeats = getReservedSeats(eventId);
+        int reservedSeats = reservedSeats(eventId);
         if (request.capacity() < reservedSeats) {
-            throw new BusinessConflictException(
-                    "Capacity (" + request.capacity() + ") cannot be less than already reserved seats (" + reservedSeats + ")."
-            );
+            throw new BusinessConflictException("Capacity (" + request.capacity()
+                    + ") cannot be less than already reserved seats (" + reservedSeats + ").");
         }
 
-        event.updateDetails(
-                request.title(),
-                request.venue(),
-                request.startsAt(),
-                request.endsAt(),
-                request.capacity()
-        );
-        Event saved = eventRepository.save(event);
+        event.updateDetails(request.title(), request.venue(), request.startsAt(), request.endsAt(), request.capacity());
+        Event saved = eventRepository.saveAndFlush(event);
         enqueueOutbox(saved);
-        return toResponse(saved, reservedSeats);
+        auditService.record(principal.id(), AuditAction.EVENT_UPDATED, AuditResourceType.EVENT, eventId);
+        return EventResponse.from(saved, reservedSeats);
     }
 
     @Transactional
-    public EventResponse publishEvent(UUID eventId) {
-        Event event = eventRepository.findById(eventId)
-                .orElseThrow(() -> new ResourceNotFoundException("Event not found: " + eventId));
+    public EventResponse publishEvent(UUID eventId, UserPrincipal principal) {
+        Event event = findEvent(eventId);
         event.publish();
-        Event saved = eventRepository.save(event);
+        Event saved = eventRepository.saveAndFlush(event);
         enqueueOutbox(saved);
-        return toResponse(saved, getReservedSeats(eventId));
+        auditService.record(principal.id(), AuditAction.EVENT_PUBLISHED, AuditResourceType.EVENT, eventId);
+        return EventResponse.from(saved, reservedSeats(eventId));
     }
 
+    /**
+     * Admins see every event. Everyone else sees published events plus their own drafts,
+     * so drafts are never exposed to other users.
+     */
     @Transactional(readOnly = true)
-    public List<EventResponse> listEvents(UUID ownerId) {
-        List<Event> events = (ownerId != null)
-                ? eventRepository.findByOwnerId(ownerId)
-                : eventRepository.findAll();
-
-        return events.stream()
-                .map(e -> toResponse(e, getReservedSeats(e.getId())))
-                .toList();
+    public List<EventResponse> listEvents(UUID ownerId, UserPrincipal principal) {
+        List<Event> events;
+        if (principal.isAdmin()) {
+            events = ownerId != null
+                    ? eventRepository.findByOwnerIdOrderByStartsAtAsc(ownerId)
+                    : eventRepository.findAllByOrderByStartsAtAsc();
+        } else {
+            events = ownerId != null
+                    ? eventRepository.findVisibleToByOwner(principal.id(), ownerId)
+                    : eventRepository.findVisibleTo(principal.id());
+        }
+        return toResponses(events);
     }
 
     @Transactional(readOnly = true)
     public List<EventResponse> searchPublicEvents(Instant from, Instant to, String query) {
+        if (from != null && to != null && to.isBefore(from)) {
+            throw new IllegalArgumentException("'to' must not be before 'from'.");
+        }
         String normalizedQuery = (query == null || query.isBlank()) ? null : query.trim();
-        return eventRepository.searchPublishedEvents(normalizedQuery, from, to).stream()
-                .map(e -> toResponse(e, getReservedSeats(e.getId())))
+        return toResponses(eventRepository.searchPublishedEvents(normalizedQuery, from, to));
+    }
+
+    private Event findEvent(UUID eventId) {
+        return eventRepository.findById(eventId)
+                .orElseThrow(() -> new ResourceNotFoundException("Event not found: " + eventId));
+    }
+
+    /** Loads seat counts for all events in one query instead of one query per event. */
+    private List<EventResponse> toResponses(List<Event> events) {
+        Map<UUID, Integer> reservedByEvent = seatProjectionRepository
+                .findAllById(events.stream().map(Event::getId).toList())
+                .stream()
+                .collect(Collectors.toMap(EventSeatProjection::getEventId, EventSeatProjection::getReservedSeats));
+        return events.stream()
+                .map(e -> EventResponse.from(e, reservedByEvent.getOrDefault(e.getId(), 0)))
                 .toList();
     }
 
-    private void enqueueOutbox(Event event) {
-        try {
-            EventSyncedPayload payload = new EventSyncedPayload(
-                    event.getId(),
-                    event.getOwnerId(),
-                    event.getTitle(),
-                    event.getVenue(),
-                    event.getStartsAt(),
-                    event.getEndsAt(),
-                    event.getCapacity(),
-                    event.isPublished(),
-                    Instant.now()
-            );
-            String json = objectMapper.writeValueAsString(payload);
-            outboxEventRepository.save(new OutboxEvent(
-                    TicketingEvents.TOPIC_EVENT_LIFECYCLE,
-                    event.getId().toString(),
-                    json
-            ));
-        } catch (JsonProcessingException e) {
-            throw new IllegalStateException("Failed to serialize EventSyncedPayload", e);
-        }
-    }
-
-    private int getReservedSeats(UUID eventId) {
+    private int reservedSeats(UUID eventId) {
         return seatProjectionRepository.findById(eventId)
                 .map(EventSeatProjection::getReservedSeats)
                 .orElse(0);
     }
 
-    private void validateDates(Instant startsAt, Instant endsAt) {
+    private void enqueueOutbox(Event event) {
+        outboxWriter.enqueue(TicketingEvents.TOPIC_EVENT_LIFECYCLE, event.getId(), new EventSyncedPayload(
+                event.getId(),
+                event.getOwnerId(),
+                event.getTitle(),
+                event.getVenue(),
+                event.getStartsAt(),
+                event.getEndsAt(),
+                event.getCapacity(),
+                event.isPublished(),
+                Instant.now()
+        ));
+    }
+
+    private static void validateDates(Instant startsAt, Instant endsAt) {
         if (!endsAt.isAfter(startsAt)) {
             throw new IllegalArgumentException("Event end time must be after start time.");
         }
-    }
-
-    private EventResponse toResponse(Event event, int reservedSeats) {
-        return EventResponse.from(event, reservedSeats);
     }
 }

@@ -13,13 +13,33 @@ spring:
       ddl-auto: update
     open-in-view: false
 
-app:
-  jwt:
-    secret: ${SECURITY_JWT_SECRET:404E635266556A586E3272357538782F413F4428472B4B6250645367566B5970}
-    access-token-expiration-ms: 3600000
-    refresh-token-expiration-ms: 604800000
-    expiration-ms: 3600000
-
 security:
   jwt:
+    # Base64-encoded HMAC key shared by all services. The default is for local development only:
+    # always override SECURITY_JWT_SECRET outside of it.
     secret: ${SECURITY_JWT_SECRET:404E635266556A586E3272357538782F413F4428472B4B6250645367566B5970}
+    access-token-expiration-ms: 900000        # 15 minutes
+    refresh-token-expiration-ms: 604800000    # 7 days
+
+app:
+  rate-limit:
+    auth-requests-per-minute: ${RATE_LIMIT_AUTH_PER_MINUTE:20}
+    api-requests-per-minute: ${RATE_LIMIT_API_PER_MINUTE:300}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+  info:
+    env:
+      enabled: true
+
+info:
+  app:
+    name: ${spring.application.name}
+    description: Registration, login and JWT issuing

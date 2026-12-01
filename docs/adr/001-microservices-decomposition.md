@@ -1,14 +1,39 @@
-# ADR-001: Decomposition into Event-Driven Microservices
+# ADR-001: Decomposition into microservices with a database per service
 
 ## Status
-Accepted
+Accepted (supersedes the initial modular monolith)
 
 ## Context
-The initial modular monolith coupled authentication, event catalog management, and high-concurrency seat reservations in a single deployable unit and shared database schema.
+Ticket sales are spiky: reservation traffic around an on-sale moment is orders of magnitude higher than
+catalog editing or login traffic. In the modular monolith, all three shared one process and one schema,
+so a reservation spike consumed the same connection pool and CPU as authentication.
 
 ## Decision
-Decompose the system into `api-gateway`, `auth-service`, `event-service`, and `reservation-service` with a shared `common-core` library and isolated PostgreSQL databases (`authdb`, `eventdb`, `reservationdb`).
+Split the system along its bounded contexts:
+
+| Service | Owns | Database |
+| :--- | :--- | :--- |
+| `auth-service` | users, credentials, refresh tokens | `authdb` |
+| `event-service` | events, publishing, `availableSeats` read model | `eventdb` |
+| `reservation-service` | reservations, idempotency keys, event projection | `reservationdb` |
+| `api-gateway` | routing only (no business logic, no authentication) | none |
+
+Cross-cutting code (JWT validation, security chain, error model, audit log, rate limiter, outbox)
+lives in `common-core`, a library rather than a service, so it adds no network hop.
+
+Each service validates JWTs itself (zero trust), so a request that bypasses the gateway is still
+authenticated and authorized.
+
+## Alternatives considered
+- **Keep the modular monolith.** Simpler to run and fully ACID, and enough for the functional scope.
+  Rejected because the main quality goal is isolating the reservation hot path.
+- **Shared database across services.** Avoids eventual consistency, but couples schemas and brings
+  back the shared connection pool bottleneck.
 
 ## Consequences
-- Independent scaling for reservation spikes without impacting catalog browsing or authentication.
-- Cross-service state synchronization moves from ACID joins to asynchronous eventual consistency via Kafka.
+- Reservations scale independently of catalog and auth.
+- Cross-service data becomes eventually consistent (ADR-002). Reservation-service validates against
+  its own projection, so booking never needs a synchronous call to event-service.
+- More moving parts (Kafka, 4 JVMs). Docker Compose, health checks and H2 defaults for local runs keep
+  this manageable.
+- ArchUnit tests enforce that `common-core` never depends on a service.

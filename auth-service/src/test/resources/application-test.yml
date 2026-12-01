@@ -1,0 +1,8 @@
+spring:
+  datasource:
+    url: jdbc:h2:mem:authdb-test;DB_CLOSE_DELAY=-1
+
+app:
+  rate-limit:
+    auth-requests-per-minute: 100000
+    api-requests-per-minute: 100000

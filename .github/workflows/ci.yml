@@ -1,10 +1,10 @@
-name: Build, Architecture & Test Suite
+name: Build & Test
 
 on:
   push:
-    branches: [main, master, develop]
+    branches: [main, develop, "feat/**"]
   pull_request:
-    branches: [main, master]
+    branches: [main]
 
 jobs:
   verify:
@@ -24,12 +24,12 @@ jobs:
       - name: Grant execute permission for mvnw
         run: chmod +x mvnw
 
-      - name: Run Tests, ArchUnit Rules & JaCoCo Report
-        run: ./mvnw clean test
+      - name: Unit, integration, concurrency, security and ArchUnit tests
+        run: ./mvnw -B clean verify
 
-      - name: Upload JaCoCo Coverage Report
+      - name: Upload JaCoCo coverage reports
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: jacoco-coverage-report
-          path: target/site/jacoco/
+          name: jacoco-coverage-reports
+          path: "**/target/site/jacoco/"

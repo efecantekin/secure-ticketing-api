@@ -1,5 +1,6 @@
 package com.inghubs.ticketing.event;
 
+import com.inghubs.ticketing.common.BusinessConflictException;
 import jakarta.persistence.*;
 import java.time.Instant;
 import java.util.UUID;
@@ -60,13 +61,16 @@ public class Event {
         this.capacity = capacity;
     }
 
+    /** Publishing is one-way; publishing an already published event is rejected. */
     public void publish() {
+        if (published) {
+            throw new BusinessConflictException("Event is already published.");
+        }
         this.published = true;
     }
 
-    // Optimistic locking tetiklemek için kapasite rezervasyonlarında version artırımını garanti eder
-    public void touchVersion() {
-        this.version = (this.version == null) ? 1L : this.version + 1;
+    public boolean isOwnedBy(UUID userId) {
+        return ownerId.equals(userId);
     }
 
     public UUID getId() { return id; }

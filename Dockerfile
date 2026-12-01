@@ -16,10 +16,12 @@ COPY event-service/src event-service/src
 COPY reservation-service/src reservation-service/src
 
 ARG MODULE_NAME
-RUN ./mvnw clean package -pl ${MODULE_NAME} -am -DskipTests
+RUN ./mvnw clean package -pl ${MODULE_NAME} -am -DskipTests -B
 
 FROM eclipse-temurin:21-jre-alpine
 WORKDIR /app
+RUN addgroup -S app && adduser -S app -G app
 ARG MODULE_NAME
 COPY --from=builder /workspace/${MODULE_NAME}/target/*.jar app.jar
+USER app
 ENTRYPOINT ["java", "-jar", "/app/app.jar"]

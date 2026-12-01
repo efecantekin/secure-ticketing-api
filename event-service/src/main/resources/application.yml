@@ -16,7 +16,38 @@ spring:
     bootstrap-servers: ${SPRING_KAFKA_BOOTSTRAP_SERVERS:localhost:9092}
     consumer:
       auto-offset-reset: earliest
+    producer:
+      acks: all
+      properties:
+        "[enable.idempotence]": true
 
 security:
   jwt:
+    # Base64-encoded HMAC key shared by all services (local development default only).
     secret: ${SECURITY_JWT_SECRET:404E635266556A586E3272357538782F413F4428472B4B6250645367566B5970}
+
+outbox:
+  poll-interval-ms: 1000
+
+app:
+  rate-limit:
+    auth-requests-per-minute: ${RATE_LIMIT_AUTH_PER_MINUTE:20}
+    api-requests-per-minute: ${RATE_LIMIT_API_PER_MINUTE:300}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      probes:
+        enabled: true
+  info:
+    env:
+      enabled: true
+
+info:
+  app:
+    name: ${spring.application.name}
+    description: Event management, publishing and public discovery
