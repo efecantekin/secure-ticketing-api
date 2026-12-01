@@ -11,8 +11,10 @@ import static org.assertj.core.api.Assertions.assertThat;
 
 class GatewayProxyControllerTest {
 
-    private final GatewayProxyController controller =
-            new GatewayProxyController("http://auth", "http://event", "http://reservation");
+    private final GatewayProxyController controller = new GatewayProxyController(new ServiceRoutes(
+            new ServiceRoutes.Target("http://auth"),
+            new ServiceRoutes.Target("http://event"),
+            new ServiceRoutes.Target("http://reservation")));
 
     @ParameterizedTest
     @CsvSource({

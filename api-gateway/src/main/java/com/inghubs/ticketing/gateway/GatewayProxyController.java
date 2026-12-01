@@ -3,7 +3,6 @@ package com.inghubs.ticketing.gateway;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
@@ -46,13 +45,11 @@ public class GatewayProxyController {
     private final String eventServiceUrl;
     private final String reservationServiceUrl;
 
-    public GatewayProxyController(@Value("${services.auth.url}") String authServiceUrl,
-                                  @Value("${services.event.url}") String eventServiceUrl,
-                                  @Value("${services.reservation.url}") String reservationServiceUrl) {
+    public GatewayProxyController(ServiceRoutes routes) {
         this.restClient = RestClient.create();
-        this.authServiceUrl = authServiceUrl;
-        this.eventServiceUrl = eventServiceUrl;
-        this.reservationServiceUrl = reservationServiceUrl;
+        this.authServiceUrl = routes.auth().url();
+        this.eventServiceUrl = routes.event().url();
+        this.reservationServiceUrl = routes.reservation().url();
     }
 
     @RequestMapping("/api/**")

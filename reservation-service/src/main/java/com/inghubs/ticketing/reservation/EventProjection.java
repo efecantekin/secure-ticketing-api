@@ -45,8 +45,15 @@ public class EventProjection {
         this.endsAt = endsAt;
     }
 
+    /** Seats can be booked until the event ends. */
+    public boolean hasEnded(Instant now) {
+        return endsAt != null && !now.isBefore(endsAt);
+    }
+
     public UUID getId() { return id; }
     public String getTitle() { return title; }
     public int getCapacity() { return capacity; }
     public boolean isPublished() { return published; }
+    public Instant getStartsAt() { return startsAt; }
+    public Instant getEndsAt() { return endsAt; }
 }

@@ -11,6 +11,7 @@ import org.springframework.context.annotation.Import;
 import org.springframework.dao.OptimisticLockingFailureException;
 import org.springframework.test.context.ActiveProfiles;
 
+import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
@@ -53,7 +54,7 @@ class ReservationConcurrencyIntegrationTest {
         Outcome outcome = runConcurrently(customers, i -> () -> reservationService.createReservation(
                 eventId, UUID.randomUUID().toString(), new CreateReservationRequest(1), customer()));
 
-        assertThat(reservationRepository.sumActiveSeatsByEventId(eventId)).isEqualTo(capacity);
+        assertThat(reservationRepository.sumActiveSeatsByEventId(eventId, Instant.now())).isEqualTo(capacity);
         assertThat(outcome.successes.get()).isEqualTo(capacity);
         assertThat(outcome.rejected.get()).isEqualTo(customers - capacity);
         assertThat(outcome.unexpected).isEmpty();
@@ -68,7 +69,7 @@ class ReservationConcurrencyIntegrationTest {
                 eventId, UUID.randomUUID().toString(), new CreateReservationRequest(3), customer()));
 
         // 3 + 3 + 3 = 9 fits, a fourth 3-seat booking would need 12.
-        assertThat(reservationRepository.sumActiveSeatsByEventId(eventId)).isEqualTo(9);
+        assertThat(reservationRepository.sumActiveSeatsByEventId(eventId, Instant.now())).isEqualTo(9);
         assertThat(outcome.successes.get()).isEqualTo(3);
         assertThat(outcome.unexpected).isEmpty();
     }
@@ -87,7 +88,7 @@ class ReservationConcurrencyIntegrationTest {
             return response;
         });
 
-        assertThat(reservationRepository.sumActiveSeatsByEventId(eventId)).isEqualTo(2);
+        assertThat(reservationRepository.sumActiveSeatsByEventId(eventId, Instant.now())).isEqualTo(2);
         assertThat(Set.copyOf(returnedIds)).hasSize(1);
         // Duplicates either replay the stored response or are told the original is still in progress.
         assertThat(outcome.successes.get() + outcome.rejected.get()).isEqualTo(15);

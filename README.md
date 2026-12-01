@@ -63,6 +63,7 @@ development JWT secret.
 | `SPRING_DATASOURCE_URL` / `_USERNAME` / `_PASSWORD` | auth, event, reservation | in-memory H2 |
 | `SPRING_KAFKA_BOOTSTRAP_SERVERS` | event, reservation | `localhost:9092` |
 | `RATE_LIMIT_AUTH_PER_MINUTE` / `RATE_LIMIT_API_PER_MINUTE` | auth, event, reservation | `20` / `300` |
+| `RESERVATION_HOLD_DURATION` | reservation | `PT15M` (ISO-8601 duration a PENDING reservation holds its seats) |
 
 ---
 
@@ -206,8 +207,8 @@ All endpoints are reached through `http://localhost:8080`.
 | `POST /api/events/{id}/publish` | owner ORGANIZER, ADMIN | one-way; publishing twice gets 409 |
 | `GET /api/events?ownerId=` | authenticated | ADMIN sees all; others see published events plus their own drafts |
 | `GET /api/events/public?from=&to=&q=` | public | published only; ISO-8601 instants; `q` matches title or venue |
-| `POST /api/events/{id}/reservations` | CUSTOMER, ADMIN | **`Idempotency-Key` header required**; creates a `PENDING` reservation |
-| `POST /api/reservations/{id}/confirm` | reservation owner, ADMIN | `PENDING → CONFIRMED`; idempotent |
+| `POST /api/events/{id}/reservations` | CUSTOMER, ADMIN | **`Idempotency-Key` header required**; creates a `PENDING` reservation that holds its seats until `expiresAt` (15 min) |
+| `POST /api/reservations/{id}/confirm` | reservation owner, ADMIN | `PENDING → CONFIRMED` before `expiresAt` (409 afterwards); idempotent |
 | `POST /api/reservations/{id}/cancel` | reservation owner, ADMIN | releases seats; idempotent (seats are released once) |
 
 **OpenAPI / Swagger UI** (each service documents its own endpoints; "Authorize" accepts the bearer token):
@@ -230,9 +231,10 @@ is in [postman/](postman/).
 ```text
 BEGIN
   SELECT event_projection WITH OPTIMISTIC_FORCE_INCREMENT   -- version bumped at commit
-  reserved = SUM(seats) WHERE status IN (PENDING, CONFIRMED)
+  reserved = SUM(seats) WHERE status = CONFIRMED
+                          OR (status = PENDING AND expires_at > now)
   if requested > capacity - reserved → 409
-  INSERT reservation, INSERT outbox row, INSERT audit row
+  INSERT reservation (expires_at = now + 15 min), INSERT outbox row, INSERT audit row
 COMMIT  -- two transactions that counted the same free seats cannot both commit
 ```
 
@@ -241,6 +243,20 @@ with jitter), recounting with fresh data. No row lock is held while the request 
 
 *Verified:* 40 threads racing for 10 seats sell exactly 10. With the lock removed, the same test
 sells 60 seats and fails, so the test genuinely detects overselling.
+
+### No seat is held forever (ADR-006)
+
+A `PENDING` reservation is a **hold**: it must be confirmed before `expiresAt` (returned in the response).
+
+- **Seats are released at `expiresAt`, immediately.** The seat count above ignores expired holds,
+  so new bookings can take those seats without waiting for any background job.
+- **An expired hold cannot be confirmed** (409): its seats may already belong to someone else.
+  Confirm takes the same projection lock as booking, so a confirm just before the deadline and a
+  booking just after it cannot both succeed.
+- **A sweeper** (`ReservationHoldExpiryJob`, every 30 s) marks expired holds `CANCELLED`, emits the
+  lifecycle event (so event-service's `availableSeats` goes back up) and audits `RESERVATION_EXPIRED`
+  with actor `SYSTEM`. It is safe to run on several instances (`@Version` + idempotent consumer).
+- Confirmed reservations never expire.
 
 ### Idempotent reservations (ADR-004)
 
@@ -289,10 +305,10 @@ never needs a synchronous call to event-service.
 ## Testing
 
 ```bash
-./mvnw clean verify          # 131 tests; JaCoCo reports in <module>/target/site/jacoco/index.html
+./mvnw clean verify          # 142 tests; JaCoCo reports in <module>/target/site/jacoco/index.html
 ```
 
-Line coverage: auth 96%, event 96%, reservation 90%, **80% overall**. JaCoCo counts each module
+Line coverage: auth 96%, event 96%, reservation 90%, **81% overall**. JaCoCo counts each module
 separately, so shared code exercised only by service tests (error handler, outbox) does not count
 toward `common-core`'s own 59%.
 
@@ -301,6 +317,7 @@ toward `common-core`'s own 59%.
 | Unit | `TokenBucketTest`, `RateLimitFilterTest`, `JwtTokenValidatorTest`, `AuthServiceTest`, `ReservationTest`, `EventTest`, `ReservationServiceTest`, ... | Domain rules, token validation (expired, forged, wrong type), rate-limit maths, auth rules |
 | Integration (H2) | `AuthApiIntegrationTest`, `EventApiIntegrationTest`, `ReservationApiIntegrationTest` | Full HTTP + security chain + JPA, outbox and audit side effects |
 | Concurrency | `ReservationConcurrencyIntegrationTest` | 40 threads / 10 seats; multi-seat requests; 15 concurrent duplicates sharing one `Idempotency-Key` |
+| Hold expiry | `ReservationHoldExpiryIntegrationTest`, `ReservationTest` | Expired holds free seats immediately, cannot be confirmed, are swept once with an event and an audit row; confirmed reservations never expire |
 | Security / RBAC | in the integration tests | 401 vs 403, role matrix, ownership, refresh token used as access token, brute-force 429 |
 | Messaging | `ReservationEventConsumerIntegrationTest` | Redelivered Kafka messages are applied once; poison message is skipped |
 | Architecture | `*ArchitectureTest` (ArchUnit) | Layering, shared module independence, constructor injection only |
@@ -317,6 +334,7 @@ toward `common-core`'s own 59%.
 | [003](docs/adr/003-optimistic-locking-concurrency.md) | Optimistic force-increment locking + retry for overselling |
 | [004](docs/adr/004-distributed-idempotency.md) | Idempotency-Key semantics |
 | [005](docs/adr/005-security-rate-limiting-audit.md) | Stateless JWT, rate limiting and audit logging |
+| [006](docs/adr/006-reservation-hold-expiry.md) | PENDING reservations are time-limited holds |
 
 ### Known trade-offs
 

@@ -9,6 +9,8 @@ import org.junit.jupiter.api.Test;
 import org.springframework.security.access.AccessDeniedException;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.time.Duration;
+import java.time.Instant;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -37,7 +39,7 @@ class ReservationServiceTest {
 
     @Test
     void cancelEmitsLifecycleEventAndAuditOnlyOnFirstCall() {
-        Reservation reservation = stored(new Reservation(UUID.randomUUID(), ownerId, 2));
+        Reservation reservation = stored(newReservation());
 
         service.cancelReservation(reservation.getId(), owner);
         service.cancelReservation(reservation.getId(), owner);
@@ -48,18 +50,17 @@ class ReservationServiceTest {
     }
 
     @Test
-    void confirmTwiceAuditsOnce() {
-        Reservation reservation = stored(new Reservation(UUID.randomUUID(), ownerId, 2));
+    void confirmDelegatesToTheLockedBookingPath() {
+        UUID id = UUID.randomUUID();
 
-        service.confirmReservation(reservation.getId(), owner);
-        service.confirmReservation(reservation.getId(), owner);
+        service.confirmReservation(id, owner);
 
-        verify(auditService, times(1)).record(any(), any(), any(), any());
+        verify(bookingService).confirmAtomic(id, owner);
     }
 
     @Test
     void strangerIsDenied() {
-        Reservation reservation = stored(new Reservation(UUID.randomUUID(), ownerId, 2));
+        Reservation reservation = stored(newReservation());
         UUID id = reservation.getId();
 
         assertThatThrownBy(() -> service.cancelReservation(id, stranger)).isInstanceOf(AccessDeniedException.class);
@@ -68,10 +69,14 @@ class ReservationServiceTest {
 
     @Test
     void adminIsAllowed() {
-        Reservation reservation = stored(new Reservation(UUID.randomUUID(), ownerId, 2));
+        Reservation reservation = stored(newReservation());
 
         assertThat(service.cancelReservation(reservation.getId(), admin).status())
                 .isEqualTo(ReservationStatus.CANCELLED);
+    }
+
+    private Reservation newReservation() {
+        return new Reservation(UUID.randomUUID(), ownerId, 2, Instant.now(), Duration.ofMinutes(15));
     }
 
     private Reservation stored(Reservation reservation) {

@@ -8,7 +8,6 @@ import com.inghubs.ticketing.idempotency.IdempotencyService;
 import com.inghubs.ticketing.reservation.dto.ReservationDtos.CreateReservationRequest;
 import com.inghubs.ticketing.reservation.dto.ReservationDtos.ReservationResponse;
 import com.inghubs.ticketing.security.UserPrincipal;
-import org.springframework.security.access.AccessDeniedException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
@@ -33,9 +32,9 @@ public class ReservationService {
     }
 
     /**
-     * Creates a PENDING reservation. Not transactional on purpose: the idempotency record is
-     * committed in its own transaction before the booking runs, so concurrent duplicates are
-     * detected through its unique constraint.
+     * Creates a PENDING reservation that holds its seats until {@code expiresAt}. Not transactional
+     * on purpose: the idempotency record is committed in its own transaction before the booking runs,
+     * so concurrent duplicates are detected through its unique constraint.
      */
     public ReservationResponse createReservation(UUID eventId,
                                                  String idempotencyKey,
@@ -52,34 +51,23 @@ public class ReservationService {
         );
     }
 
-    @Transactional
+    /** Confirms a hold before it expires; idempotent. Runs under the booking lock (see the booking service). */
     public ReservationResponse confirmReservation(UUID reservationId, UserPrincipal principal) {
-        Reservation reservation = findOwnedReservation(reservationId, principal);
-        if (reservation.confirm()) {
-            reservationRepository.saveAndFlush(reservation);
-            auditService.record(principal.id(), AuditAction.RESERVATION_CONFIRMED, AuditResourceType.RESERVATION, reservationId);
-        }
-        return ReservationResponse.from(reservation);
+        return bookingService.confirmAtomic(reservationId, principal);
     }
 
     /** Cancelling is idempotent: seats are released (and the event emitted) only on the first cancel. */
     @Transactional
     public ReservationResponse cancelReservation(UUID reservationId, UserPrincipal principal) {
-        Reservation reservation = findOwnedReservation(reservationId, principal);
+        Reservation reservation = reservationRepository.findById(reservationId)
+                .orElseThrow(() -> new ResourceNotFoundException("Reservation not found: " + reservationId));
+        ReservationAccessPolicy.requireOwnerOrAdmin(reservation, principal);
+
         if (reservation.cancel()) {
             reservationRepository.saveAndFlush(reservation);
             bookingService.publishLifecycleEvent(reservation, principal.email());
             auditService.record(principal.id(), AuditAction.RESERVATION_CANCELLED, AuditResourceType.RESERVATION, reservationId);
         }
         return ReservationResponse.from(reservation);
-    }
-
-    private Reservation findOwnedReservation(UUID reservationId, UserPrincipal principal) {
-        Reservation reservation = reservationRepository.findById(reservationId)
-                .orElseThrow(() -> new ResourceNotFoundException("Reservation not found: " + reservationId));
-        if (!principal.isAdmin() && !reservation.isOwnedBy(principal.id())) {
-            throw new AccessDeniedException("You can only manage your own reservations.");
-        }
-        return reservation;
     }
 }

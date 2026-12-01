@@ -12,22 +12,27 @@ import jakarta.persistence.Index;
 import jakarta.persistence.Table;
 import jakarta.persistence.Version;
 
+import java.time.Duration;
 import java.time.Instant;
 import java.util.UUID;
 
 /**
  * A seat reservation. State machine:
  * <pre>
- *   PENDING ──confirm──▶ CONFIRMED
- *      │                     │
- *      └──────cancel─────────┴──▶ CANCELLED (final)
+ *   PENDING ──confirm (before expiresAt)──▶ CONFIRMED
+ *      │                                        │
+ *      ├──cancel─────────────────────────────────┴──▶ CANCELLED (final)
+ *      └──hold expired (sweeper)──────────────────────▶ CANCELLED
  * </pre>
- * {@code @Version} prevents a concurrent confirm and cancel from silently overwriting each other.
+ * A PENDING reservation holds its seats only until {@code expiresAt}; after that its seats no
+ * longer count against capacity, even before the sweeper has formally cancelled it.
+ * {@code @Version} prevents a concurrent confirm, cancel or expiry from silently overwriting each other.
  */
 @Entity
 @Table(name = "reservations", indexes = {
     @Index(name = "idx_reservations_event_status", columnList = "event_id, status"),
-    @Index(name = "idx_reservations_user", columnList = "user_id")
+    @Index(name = "idx_reservations_user", columnList = "user_id"),
+    @Index(name = "idx_reservations_status_expires", columnList = "status, expires_at")
 })
 public class Reservation {
 
@@ -51,17 +56,27 @@ public class Reservation {
     @Column(name = "created_at", nullable = false, updatable = false)
     private Instant createdAt;
 
+    /** End of the hold for a PENDING reservation. Irrelevant once CONFIRMED or CANCELLED. */
+    @Column(name = "expires_at", nullable = false)
+    private Instant expiresAt;
+
     @Version
     private Long version;
 
     protected Reservation() {}
 
-    public Reservation(UUID eventId, UUID userId, int seats) {
+    public Reservation(UUID eventId, UUID userId, int seats, Instant now, Duration holdDuration) {
         this.eventId = eventId;
         this.userId = userId;
         this.seats = seats;
         this.status = ReservationStatus.PENDING;
-        this.createdAt = Instant.now();
+        this.createdAt = now;
+        this.expiresAt = now.plus(holdDuration);
+    }
+
+    /** True for a PENDING reservation whose hold has run out; such seats are free again. */
+    public boolean isHoldExpired(Instant now) {
+        return status == ReservationStatus.PENDING && !now.isBefore(expiresAt);
     }
 
     /**
@@ -69,12 +84,15 @@ public class Reservation {
      *
      * @return true if the status changed
      */
-    public boolean confirm() {
+    public boolean confirm(Instant now) {
         if (status == ReservationStatus.CANCELLED) {
             throw new BusinessConflictException("A cancelled reservation cannot be confirmed.");
         }
         if (status == ReservationStatus.CONFIRMED) {
             return false;
+        }
+        if (isHoldExpired(now)) {
+            throw new BusinessConflictException("The reservation hold has expired. Please reserve again.");
         }
         status = ReservationStatus.CONFIRMED;
         return true;
@@ -94,6 +112,19 @@ public class Reservation {
         return true;
     }
 
+    /**
+     * Ends an expired hold. Does nothing if the reservation was confirmed or cancelled meanwhile.
+     *
+     * @return true if the hold was expired by this call
+     */
+    public boolean expireHold(Instant now) {
+        if (!isHoldExpired(now)) {
+            return false;
+        }
+        status = ReservationStatus.CANCELLED;
+        return true;
+    }
+
     public boolean isOwnedBy(UUID candidateUserId) {
         return userId.equals(candidateUserId);
     }
@@ -104,5 +135,6 @@ public class Reservation {
     public ReservationStatus getStatus() { return status; }
     public int getSeats() { return seats; }
     public Instant getCreatedAt() { return createdAt; }
+    public Instant getExpiresAt() { return expiresAt; }
     public Long getVersion() { return version; }
 }

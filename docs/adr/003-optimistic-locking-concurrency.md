@@ -14,7 +14,7 @@ detectable:
 
 ```text
 SELECT projection WITH LockModeType.OPTIMISTIC_FORCE_INCREMENT   -- version++ at commit
-reserved = SUM(seats) of PENDING + CONFIRMED reservations
+reserved = SUM(seats) of CONFIRMED + unexpired PENDING reservations   -- see ADR-006
 if requested > capacity - reserved → 409 Conflict
 INSERT reservation (+ outbox row + audit row)
 COMMIT
@@ -25,8 +25,10 @@ Of two transactions that read the same version, only the first commit succeeds. 
 (up to 10 retries, 15 ms delay, 10 ms jitter) with a fresh count. If retries run out, the client
 gets 409 ("concurrent update, retry"). Overselling is never the fallback.
 
-`Reservation` also carries `@Version`, so a concurrent confirm and cancel on the same reservation
-cannot silently overwrite each other.
+`Reservation` also carries `@Version`, so a concurrent confirm, cancel or hold expiry on the same
+reservation cannot silently overwrite each other. Confirming a hold takes the same projection lock as
+booking, because a confirm near the hold deadline can also turn seats a booking saw as free into taken
+seats (ADR-006).
 
 ## Alternatives considered
 - **Pessimistic lock (`SELECT … FOR UPDATE`).** Also correct and simpler to reason about, but it holds

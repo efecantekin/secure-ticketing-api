@@ -17,6 +17,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.ResultActions;
 import tools.jackson.databind.ObjectMapper;
 
+import java.time.Instant;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
@@ -87,7 +88,7 @@ class ReservationApiIntegrationTest {
                 .andReturn().getResponse().getContentAsString());
 
         assertThat(replay).isEqualTo(first);
-        assertThat(reservationRepository.sumActiveSeatsByEventId(eventId)).isEqualTo(2);
+        assertThat(reservationRepository.sumActiveSeatsByEventId(eventId, Instant.now())).isEqualTo(2);
     }
 
     @Test
@@ -99,7 +100,7 @@ class ReservationApiIntegrationTest {
         reserve(customer, eventId, key, 3)
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.message").value("Idempotency-Key was already used with a different request payload."));
-        assertThat(reservationRepository.sumActiveSeatsByEventId(eventId)).isEqualTo(2);
+        assertThat(reservationRepository.sumActiveSeatsByEventId(eventId, Instant.now())).isEqualTo(2);
     }
 
     @Test
@@ -110,7 +111,7 @@ class ReservationApiIntegrationTest {
         reserve(customer, eventId, sharedKey, 1).andExpect(status().isCreated());
         reserve(otherCustomer, eventId, sharedKey, 1).andExpect(status().isCreated());
 
-        assertThat(reservationRepository.sumActiveSeatsByEventId(eventId)).isEqualTo(2);
+        assertThat(reservationRepository.sumActiveSeatsByEventId(eventId, Instant.now())).isEqualTo(2);
     }
 
     @Test
@@ -161,6 +162,13 @@ class ReservationApiIntegrationTest {
         reserve(customer, testData.draftEvent(10), UUID.randomUUID().toString(), 1)
                 .andExpect(status().isConflict())
                 .andExpect(jsonPath("$.message").value("Cannot reserve seats for an unpublished event."));
+    }
+
+    @Test
+    void endedEventCannotBeReserved() throws Exception {
+        reserve(customer, testData.pastEvent(10), UUID.randomUUID().toString(), 1)
+                .andExpect(status().isConflict())
+                .andExpect(jsonPath("$.message").value("Cannot reserve seats for an event that has already ended."));
     }
 
     @Test

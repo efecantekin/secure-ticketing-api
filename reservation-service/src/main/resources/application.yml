@@ -30,6 +30,9 @@ outbox:
   poll-interval-ms: 1000
 
 app:
+  reservation:
+    hold-duration: ${RESERVATION_HOLD_DURATION:PT15M}   # PENDING reservations must be confirmed within this time
+    expiry-sweep-interval-ms: 30000
   idempotency:
     ttl-hours: 24
   rate-limit:
