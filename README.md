@@ -36,18 +36,29 @@ database per service, a transactional outbox, and Kafka for synchronization betw
 
 ```bash
 docker compose up -d --build
-docker compose ps          # all services become "healthy" within ~1 minute
+docker compose ps          # the gateway starts once the three backend services are "healthy"
 ```
 
 The API is served through the gateway at **http://localhost:8080**.
 
 ### Option B: Maven (local JVMs, in-memory H2)
 
-Requirements: JDK 21. Kafka is only needed for cross-service synchronization; for that part,
-start it with `docker compose up -d kafka`.
+Requirements: JDK 21. On Windows, use `.\mvnw.cmd` instead of `./mvnw`.
+
+Kafka is also needed for the full flow: a published event becomes bookable
+only after reservation-service receives it through Kafka. Without Kafka, authentication and event
+management still work. The Compose broker advertises a container-only address, so for local JVMs
+start a standalone broker instead:
 
 ```bash
-./mvnw clean verify                                   # build + all tests + coverage
+docker run -d --name ticketing-kafka-local -p 9092:9092 apache/kafka:3.9.0
+```
+
+Build once, then start each service in its own terminal (`install` is required: the services
+resolve `common-core` from the local Maven repository):
+
+```bash
+./mvnw clean install                                  # build + all tests + coverage
 ./mvnw -pl auth-service spring-boot:run               # :8081
 ./mvnw -pl event-service spring-boot:run              # :8082
 ./mvnw -pl reservation-service spring-boot:run        # :8083
@@ -111,7 +122,7 @@ and business rules) → `Repository` (JPA). Domain rules live on entities (`Rese
 `Event.publish`). ArchUnit tests enforce that controllers never touch repositories, that services never
 depend on controllers, and that the shared module never depends on a service.
 
-**Exception model:** every error, including 401, 403 and 429 produced by filters, uses one JSON shape:
+**Exception model:** every service error, including 401, 403 and 429 produced by filters, uses one JSON shape:
 
 ```json
 {
@@ -133,6 +144,7 @@ depend on controllers, and that the shared module never depends on a service.
 | 409 | Business rule (sold out, unpublished, already published, cancelled reservation) or concurrent update |
 | 429 | Rate limit exceeded (`Retry-After` header set) |
 | 500 | Unexpected; logged server-side, no details leaked |
+| 503 | Returned by the gateway when a service is unreachable (same fields, without `validationErrors`) |
 
 ---
 
@@ -265,7 +277,9 @@ A `PENDING` reservation is a **hold**: it must be confirmed before `expiresAt` (
   several concurrent duplicates win.
 - Same key and same payload: the stored response is replayed and no new reservation is created.
 - Same key and a different payload: **409**. Duplicate while the original is still running: **409**.
-- If the original request failed, the key is released, so retrying with the same key is safe.
+- If the original request failed, the key is released so the client can retry with the same key.
+  Known limitation: if a commit succeeds but its result is lost (for example, the database connection
+  drops), the key is released as well and a retry could book twice.
 - Keys expire after 24 h (`app.idempotency.ttl-hours`).
 
 ### Cross-service consistency (ADR-002)
@@ -286,8 +300,8 @@ never needs a synchronous call to event-service.
 | Tokens | HS384 JWT; 15 min access token; 7-day refresh token stored server-side, rotated on use; `type` claim enforced on both sides. |
 | Authorization | URL rules plus method security (`@PreAuthorize`); ownership checks for events (`@eventSecurity.isOwner`) and reservations. |
 | Draft confidentiality | Drafts are visible only to their owner and admins. |
-| Rate limiting | Token bucket per client IP: 20/min on `/api/auth/**` (brute-force protection), 300/min on other routes. Returns 429 with `Retry-After` and `X-RateLimit-*` headers. |
-| Audit log | `audit_logs` (actorId, action, resourceType, resourceId, ip, userAgent, createdAt) for register, login success/failure, refresh, event create/update/publish, reservation create/confirm/cancel. Written in the business transaction, so a rolled-back action leaves no audit row. |
+| Rate limiting | Token bucket per client IP: 20/min on `/api/auth/**` (brute-force protection), 300/min on other `/api/**` routes. Returns 429 with `Retry-After` and `X-RateLimit-*` headers. |
+| Audit log | `audit_logs` (actorId, action, resourceType, resourceId, ip, userAgent, createdAt) for register, login success/failure, refresh, event create/update/publish, reservation create/confirm/cancel/expire. Business actions are audited in their own transaction, so a rolled-back action leaves no audit row; login attempts are recorded separately, so failures are kept. |
 | Transport & headers | Stateless (no session); CSRF is disabled because tokens travel in a header, not a cookie. |
 | Containers | Runtime images run as a non-root user. |
 
@@ -296,7 +310,9 @@ never needs a synchronous call to event-service.
 ## Observability
 
 - **Actuator** on every service: `/actuator/health` (with liveness/readiness probes), `/actuator/info`, `/actuator/metrics`.
-  Health and info are public; metrics require authentication. Docker Compose health checks use `/actuator/health`.
+  Health and info are public. Metrics require authentication on auth, event and reservation; the gateway
+  has no security layer, so its own metrics are public. The Docker Compose health checks of the three
+  backend services use `/actuator/health`.
 - **Structured errors** with request path; unexpected errors are logged with a stack trace.
 - **Audit trail** in each service's database.
 
@@ -308,7 +324,7 @@ never needs a synchronous call to event-service.
 ./mvnw clean verify          # 142 tests; JaCoCo reports in <module>/target/site/jacoco/index.html
 ```
 
-Line coverage: auth 96%, event 96%, reservation 90%, **81% overall**. JaCoCo counts each module
+Line coverage: auth 96%, event 96%, reservation 90%, gateway 51%, **81% overall**. JaCoCo counts each module
 separately, so shared code exercised only by service tests (error handler, outbox) does not count
 toward `common-core`'s own 59%.
 
@@ -342,6 +358,8 @@ toward `common-core`'s own 59%.
   Kafka message is consumed (normally well under a second). `availableSeats` in event-service is a
   read model and may lag briefly; the authoritative check always happens in reservation-service.
 - **In-memory rate limiting** is per instance. With several replicas, move the buckets to Redis.
+- **Compose publishes service ports 8081-8083** for Swagger UI. `X-Forwarded-For` is only trustworthy
+  when services are reached through the gateway, so do not publish these ports outside local development.
 - **One shared HMAC secret.** Simple to operate; an asymmetric key pair (RS256 + JWKS) would let
   services verify tokens without being able to sign them.
 
