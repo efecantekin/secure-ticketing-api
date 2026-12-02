@@ -7,6 +7,7 @@
   "variable": [
     { "key": "baseUrl", "value": "http://localhost:8080" },
     { "key": "organizerToken", "value": "" },
+    { "key": "organizerId", "value": "" },
     { "key": "customerToken", "value": "" },
     { "key": "refreshToken", "value": "" },
     { "key": "eventId", "value": "" },
@@ -18,6 +19,30 @@
       "name": "1. Auth & Token Lifecycle",
       "item": [
         {
+          "name": "Register New Customer",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 201 Created', () => pm.response.to.have.status(201));",
+                  "pm.test('Role defaults to CUSTOMER', () => pm.expect(pm.response.json().roles).to.eql(['CUSTOMER']));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [{ "key": "Content-Type", "value": "application/json" }],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"email\": \"customer-{{$guid}}@example.com\",\n  \"password\": \"Str0ngPass!\"\n}"
+            },
+            "url": "{{baseUrl}}/api/auth/register"
+          }
+        },
+        {
           "name": "Login as Organizer (Seed)",
           "event": [
             {
@@ -27,6 +52,7 @@
                   "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
                   "const json = pm.response.json();",
                   "pm.collectionVariables.set('organizerToken', json.accessToken);",
+                  "pm.collectionVariables.set('organizerId', json.userId);",
                   "pm.collectionVariables.set('refreshToken', json.refreshToken);"
                 ],
                 "type": "text/javascript"
@@ -153,6 +179,16 @@
                 ],
                 "type": "text/javascript"
               }
+            },
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Title is updated', () => pm.expect(pm.response.json().title).to.include('(Updated)'));"
+                ],
+                "type": "text/javascript"
+              }
             }
           ],
           "request": {
@@ -170,6 +206,20 @@
         },
         {
           "name": "Publish Event (Owner)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Event is published', () => pm.expect(pm.response.json().published).to.eql(true));",
+                  "// reservation-service learns about the event through Kafka; wait before reserving.",
+                  "setTimeout(() => {}, 3000);"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "POST",
             "header": [
@@ -180,6 +230,18 @@
         },
         {
           "name": "Public Event Discovery (No Auth)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Published event is listed', () => pm.expect(pm.response.json().map(e => e.id)).to.include(pm.collectionVariables.get('eventId')));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "GET",
             "url": {
@@ -187,6 +249,34 @@
               "host": ["{{baseUrl}}"],
               "path": ["api", "events", "public"],
               "query": [{ "key": "q", "value": "ING" }]
+            }
+          }
+        },
+        {
+          "name": "List Events by Owner",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('All events belong to the organizer', () => pm.response.json().forEach(e => pm.expect(e.ownerId).to.eql(pm.collectionVariables.get('organizerId'))));",
+                  "pm.test('Created event is listed', () => pm.expect(pm.response.json().map(e => e.id)).to.include(pm.collectionVariables.get('eventId')));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{organizerToken}}" }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/api/events?ownerId={{organizerId}}",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "events"],
+              "query": [{ "key": "ownerId", "value": "{{organizerId}}" }]
             }
           }
         }
@@ -290,6 +380,18 @@
         },
         {
           "name": "Confirm Reservation (Owner)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Reservation is CONFIRMED', () => pm.expect(pm.response.json().status).to.eql('CONFIRMED'));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "POST",
             "header": [
@@ -300,12 +402,73 @@
         },
         {
           "name": "Cancel Reservation (Owner)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
+                  "pm.test('Reservation is CANCELLED', () => pm.expect(pm.response.json().status).to.eql('CANCELLED'));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "POST",
             "header": [
               { "key": "Authorization", "value": "Bearer {{customerToken}}" }
             ],
             "url": "{{baseUrl}}/api/reservations/{{reservationId}}/cancel"
+          }
+        }
+      ]
+    },
+    {
+      "name": "4. Access Control",
+      "item": [
+        {
+          "name": "List Events Without Token -> 401",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 401 Unauthorized', () => pm.response.to.have.status(401));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "url": "{{baseUrl}}/api/events"
+          }
+        },
+        {
+          "name": "Create Event as Customer -> 403",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Status 403 Forbidden', () => pm.response.to.have.status(403));"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "POST",
+            "header": [
+              { "key": "Authorization", "value": "Bearer {{customerToken}}" },
+              { "key": "Content-Type", "value": "application/json" }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"title\": \"Not Allowed\",\n  \"venue\": \"Vadistanbul Arena\",\n  \"startsAt\": \"2099-01-01T18:00:00Z\",\n  \"endsAt\": \"2099-01-01T21:00:00Z\",\n  \"capacity\": 10\n}"
+            },
+            "url": "{{baseUrl}}/api/events"
           }
         }
       ]

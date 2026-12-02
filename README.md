@@ -253,8 +253,9 @@ COMMIT  -- two transactions that counted the same free seats cannot both commit
 The losing transaction gets an optimistic lock failure and is retried (`@Retryable`, up to 10 times
 with jitter), recounting with fresh data. No row lock is held while the request runs.
 
-*Verified:* 40 threads racing for 10 seats sell exactly 10. With the lock removed, the same test
-sells 60 seats and fails, so the test genuinely detects overselling.
+*Verified:* 40 threads racing for 10 seats sell exactly 10. With the lock removed, both
+overselling tests fail; the multi-seat test (20 threads × 3 seats) sells 60 seats instead of 9, so the
+tests genuinely detect overselling.
 
 ### No seat is held forever (ADR-006)
 

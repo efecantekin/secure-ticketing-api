@@ -44,6 +44,7 @@ seats (ADR-006).
 - No row lock held while the request runs; conflicts are cheap retries.
 - Verified by `ReservationConcurrencyIntegrationTest`: 40 threads racing for 10 seats sell exactly 10;
   20 threads requesting 3 seats each against capacity 10 sell exactly 9. As a mutation check, removing
-  the lock makes the same test sell 60 seats and fail, so the test really detects overselling.
+  the lock makes both tests fail; the multi-seat test sells 60 seats instead of 9, so the tests really
+  detect overselling.
 - Under extreme contention on a single event, some requests may exhaust retries and receive 409 even
   though seats remain; clients can safely retry with the same Idempotency-Key (ADR-004).
