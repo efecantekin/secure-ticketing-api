@@ -11,6 +11,7 @@
     { "key": "customerToken", "value": "" },
     { "key": "refreshToken", "value": "" },
     { "key": "eventId", "value": "" },
+    { "key": "eventStartsAt", "value": "" },
     { "key": "reservationId", "value": "" },
     { "key": "idempotencyKey", "value": "" }
   ],
@@ -213,6 +214,7 @@
                 "exec": [
                   "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
                   "pm.test('Event is published', () => pm.expect(pm.response.json().published).to.eql(true));",
+                  "pm.collectionVariables.set('eventStartsAt', pm.response.json().startsAt);",
                   "// reservation-service learns about the event through Kafka; wait before reserving.",
                   "setTimeout(() => {}, 3000);"
                 ],
@@ -236,7 +238,8 @@
               "script": {
                 "exec": [
                   "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
-                  "pm.test('Published event is listed', () => pm.expect(pm.response.json().map(e => e.id)).to.include(pm.collectionVariables.get('eventId')));"
+                  "pm.test('Published event is listed', () => pm.expect(pm.response.json().content.map(e => e.id)).to.include(pm.collectionVariables.get('eventId')));",
+                  "pm.test('Page metadata is returned', () => pm.expect(pm.response.json().page).to.include({ number: 0, size: 100 }));"
                 ],
                 "type": "text/javascript"
               }
@@ -245,10 +248,14 @@
           "request": {
             "method": "GET",
             "url": {
-              "raw": "{{baseUrl}}/api/events/public?q=ING",
+              "raw": "{{baseUrl}}/api/events/public?q=ING&from={{eventStartsAt}}&size=100",
               "host": ["{{baseUrl}}"],
               "path": ["api", "events", "public"],
-              "query": [{ "key": "q", "value": "ING" }]
+              "query": [
+                { "key": "q", "value": "ING" },
+                { "key": "from", "value": "{{eventStartsAt}}" },
+                { "key": "size", "value": "100" }
+              ]
             }
           }
         },
@@ -260,8 +267,8 @@
               "script": {
                 "exec": [
                   "pm.test('Status 200 OK', () => pm.response.to.have.status(200));",
-                  "pm.test('All events belong to the organizer', () => pm.response.json().forEach(e => pm.expect(e.ownerId).to.eql(pm.collectionVariables.get('organizerId'))));",
-                  "pm.test('Created event is listed', () => pm.expect(pm.response.json().map(e => e.id)).to.include(pm.collectionVariables.get('eventId')));"
+                  "pm.test('All events belong to the organizer', () => pm.response.json().content.forEach(e => pm.expect(e.ownerId).to.eql(pm.collectionVariables.get('organizerId'))));",
+                  "pm.test('Created event is listed', () => pm.expect(pm.response.json().content.map(e => e.id)).to.include(pm.collectionVariables.get('eventId')));"
                 ],
                 "type": "text/javascript"
               }
@@ -273,10 +280,13 @@
               { "key": "Authorization", "value": "Bearer {{organizerToken}}" }
             ],
             "url": {
-              "raw": "{{baseUrl}}/api/events?ownerId={{organizerId}}",
+              "raw": "{{baseUrl}}/api/events?ownerId={{organizerId}}&size=100",
               "host": ["{{baseUrl}}"],
               "path": ["api", "events"],
-              "query": [{ "key": "ownerId", "value": "{{organizerId}}" }]
+              "query": [
+                { "key": "ownerId", "value": "{{organizerId}}" },
+                { "key": "size", "value": "100" }
+              ]
             }
           }
         }

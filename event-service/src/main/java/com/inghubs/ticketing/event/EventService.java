@@ -11,11 +11,14 @@ import com.inghubs.ticketing.events.TicketingEvents;
 import com.inghubs.ticketing.events.TicketingEvents.EventSyncedPayload;
 import com.inghubs.ticketing.outbox.OutboxWriter;
 import com.inghubs.ticketing.security.UserPrincipal;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.PageRequest;
+import org.springframework.data.domain.Pageable;
+import org.springframework.data.domain.Sort;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Instant;
-import java.util.List;
 import java.util.Map;
 import java.util.UUID;
 import java.util.stream.Collectors;
@@ -27,6 +30,11 @@ import java.util.stream.Collectors;
  */
 @Service
 public class EventService {
+
+    static final int MAX_PAGE_SIZE = 100;
+
+    /** The id breaks ties, so events with the same start time keep one order across pages. */
+    private static final Sort LIST_ORDER = Sort.by("startsAt", "id");
 
     private final EventRepository eventRepository;
     private final EventSeatProjectionRepository seatProjectionRepository;
@@ -92,27 +100,28 @@ public class EventService {
      * so drafts are never exposed to other users.
      */
     @Transactional(readOnly = true)
-    public List<EventResponse> listEvents(UUID ownerId, UserPrincipal principal) {
-        List<Event> events;
+    public Page<EventResponse> listEvents(UUID ownerId, int page, int size, UserPrincipal principal) {
+        Pageable pageable = pageRequest(page, size);
+        Page<Event> events;
         if (principal.isAdmin()) {
             events = ownerId != null
-                    ? eventRepository.findByOwnerIdOrderByStartsAtAsc(ownerId)
-                    : eventRepository.findAllByOrderByStartsAtAsc();
+                    ? eventRepository.findByOwnerId(ownerId, pageable)
+                    : eventRepository.findAll(pageable);
         } else {
             events = ownerId != null
-                    ? eventRepository.findVisibleToByOwner(principal.id(), ownerId)
-                    : eventRepository.findVisibleTo(principal.id());
+                    ? eventRepository.findVisibleToByOwner(principal.id(), ownerId, pageable)
+                    : eventRepository.findVisibleTo(principal.id(), pageable);
         }
         return toResponses(events);
     }
 
     @Transactional(readOnly = true)
-    public List<EventResponse> searchPublicEvents(Instant from, Instant to, String query) {
+    public Page<EventResponse> searchPublicEvents(Instant from, Instant to, String query, int page, int size) {
         if (from != null && to != null && to.isBefore(from)) {
             throw new IllegalArgumentException("'to' must not be before 'from'.");
         }
         String normalizedQuery = (query == null || query.isBlank()) ? null : query.trim();
-        return toResponses(eventRepository.searchPublishedEvents(normalizedQuery, from, to));
+        return toResponses(eventRepository.searchPublishedEvents(normalizedQuery, from, to, pageRequest(page, size)));
     }
 
     private Event findEvent(UUID eventId) {
@@ -120,15 +129,24 @@ public class EventService {
                 .orElseThrow(() -> new ResourceNotFoundException("Event not found: " + eventId));
     }
 
-    /** Loads seat counts for all events in one query instead of one query per event. */
-    private List<EventResponse> toResponses(List<Event> events) {
+    private static Pageable pageRequest(int page, int size) {
+        if (size < 1 || size > MAX_PAGE_SIZE) {
+            throw new IllegalArgumentException("'size' must be between 1 and " + MAX_PAGE_SIZE + ".");
+        }
+        // JPA takes the row offset as an int.
+        if (page < 0 || (long) page * size > Integer.MAX_VALUE) {
+            throw new IllegalArgumentException("'page' is out of range.");
+        }
+        return PageRequest.of(page, size, LIST_ORDER);
+    }
+
+    /** Loads seat counts for the whole page in one query instead of one query per event. */
+    private Page<EventResponse> toResponses(Page<Event> events) {
         Map<UUID, Integer> reservedByEvent = seatProjectionRepository
                 .findAllById(events.stream().map(Event::getId).toList())
                 .stream()
                 .collect(Collectors.toMap(EventSeatProjection::getEventId, EventSeatProjection::getReservedSeats));
-        return events.stream()
-                .map(e -> EventResponse.from(e, reservedByEvent.getOrDefault(e.getId(), 0)))
-                .toList();
+        return events.map(e -> EventResponse.from(e, reservedByEvent.getOrDefault(e.getId(), 0)));
     }
 
     private int reservedSeats(UUID eventId) {

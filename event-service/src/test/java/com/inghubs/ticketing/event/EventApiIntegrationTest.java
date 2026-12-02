@@ -8,6 +8,8 @@ import com.inghubs.ticketing.outbox.OutboxEvent;
 import com.inghubs.ticketing.outbox.OutboxEventRepository;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.CsvSource;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
 import org.springframework.boot.webmvc.test.autoconfigure.AutoConfigureMockMvc;
@@ -19,11 +21,13 @@ import tools.jackson.databind.ObjectMapper;
 
 import java.time.Instant;
 import java.time.temporal.ChronoUnit;
+import java.util.ArrayList;
+import java.util.List;
 import java.util.UUID;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.hamcrest.Matchers.hasItem;
-import static org.hamcrest.Matchers.not;
+import static org.hamcrest.Matchers.contains;
+import static org.hamcrest.Matchers.containsInAnyOrder;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.put;
@@ -239,31 +243,95 @@ class EventApiIntegrationTest {
 
     // ---- Listing and discovery ------------------------------------------------------------
 
+    /** Lists start empty, so whole pages can be asserted and a hidden event cannot just be on another page. */
     @Test
     void draftsAreVisibleOnlyToOwnerAndAdmin() throws Exception {
+        eventRepository.deleteAll();
         String draftId = createdEventId(organizer, "Secret Draft", 10);
+        String publishedId = createdEventId(organizer, "Published", 10);
+        publish(organizer, publishedId).andExpect(status().isOk());
 
-        mockMvc.perform(get("/api/events").header("Authorization", customer))
-                .andExpect(status().isOk())
-                .andExpect(jsonPath("$[*].id", not(hasItem(draftId))));
-        mockMvc.perform(get("/api/events").header("Authorization", otherOrganizer))
-                .andExpect(jsonPath("$[*].id", not(hasItem(draftId))));
-        mockMvc.perform(get("/api/events").header("Authorization", organizer))
-                .andExpect(jsonPath("$[*].id", hasItem(draftId)));
-        mockMvc.perform(get("/api/events").header("Authorization", admin))
-                .andExpect(jsonPath("$[*].id", hasItem(draftId)));
+        for (String outsider : List.of(customer, otherOrganizer)) {
+            mockMvc.perform(get("/api/events").header("Authorization", outsider))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.content[*].id", contains(publishedId)))
+                    .andExpect(jsonPath("$.page.totalElements").value(1));
+        }
+        for (String insider : List.of(organizer, admin)) {
+            mockMvc.perform(get("/api/events").header("Authorization", insider))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.content[*].id", containsInAnyOrder(draftId, publishedId)))
+                    .andExpect(jsonPath("$.page.totalElements").value(2));
+        }
     }
 
     @Test
     void listCanBeFilteredByOwner() throws Exception {
-        String mine = createdEventId(organizer, "Mine", 10);
-        String theirs = createdEventId(otherOrganizer, "Theirs", 10);
+        String draft = createdEventId(organizer, "Mine", 10);
+        String published = createdEventId(organizer, "Mine, published", 10);
+        publish(organizer, published).andExpect(status().isOk());
+        createdEventId(otherOrganizer, "Theirs", 10);
 
         mockMvc.perform(get("/api/events").param("ownerId", organizerId.toString()).header("Authorization", admin))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$[*].id", hasItem(mine)))
-                .andExpect(jsonPath("$[*].id", not(hasItem(theirs))))
-                .andExpect(jsonPath("$[*].ownerId", not(hasItem(otherOrganizerId.toString()))));
+                .andExpect(jsonPath("$.content[*].id", containsInAnyOrder(draft, published)));
+        mockMvc.perform(get("/api/events").param("ownerId", organizerId.toString()).header("Authorization", customer))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content[*].id", contains(published)));
+    }
+
+    /** All events start at the same time, so this also covers the id tie-breaker. */
+    @Test
+    void pagesAreBoundedAndDoNotOverlap() throws Exception {
+        List<String> expected = new ArrayList<>();
+        for (int i = 0; i < 5; i++) {
+            expected.add(createdEventId(organizer, "Paged " + i, 10));
+        }
+
+        List<String> seen = new ArrayList<>();
+        for (int page = 0; page < 3; page++) {
+            String json = mockMvc.perform(get("/api/events")
+                            .param("ownerId", organizerId.toString())
+                            .param("page", String.valueOf(page))
+                            .param("size", "2")
+                            .header("Authorization", organizer))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.content.length()").value(page < 2 ? 2 : 1))
+                    .andExpect(jsonPath("$.page.number").value(page))
+                    .andExpect(jsonPath("$.page.size").value(2))
+                    .andExpect(jsonPath("$.page.totalElements").value(5))
+                    .andExpect(jsonPath("$.page.totalPages").value(3))
+                    .andReturn().getResponse().getContentAsString();
+            objectMapper.readTree(json).get("content").forEach(e -> seen.add(e.get("id").asString()));
+        }
+        assertThat(seen).containsExactlyInAnyOrderElementsOf(expected);
+    }
+
+    @Test
+    void publicDiscoveryIsPagedWithADefaultSizeOf20() throws Exception {
+        String tag = UUID.randomUUID().toString().substring(0, 8);
+        for (int i = 0; i < 21; i++) {
+            publish(organizer, createdEventId(organizer, "Many " + tag, 10)).andExpect(status().isOk());
+        }
+
+        mockMvc.perform(get("/api/events/public").param("q", tag))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.content.length()").value(20))
+                .andExpect(jsonPath("$.page.totalElements").value(21));
+        mockMvc.perform(get("/api/events/public").param("q", tag).param("page", "1"))
+                .andExpect(jsonPath("$.content.length()").value(1));
+        mockMvc.perform(get("/api/events/public").param("q", tag).param("size", "100"))
+                .andExpect(jsonPath("$.content.length()").value(21));
+    }
+
+    @ParameterizedTest
+    @CsvSource({"-1, 20", "2147483647, 100", "0, 0", "0, 101", "first, 20"})
+    void invalidPageParametersReturn400(String page, String size) throws Exception {
+        mockMvc.perform(get("/api/events/public").param("page", page).param("size", size))
+                .andExpect(status().isBadRequest());
+        mockMvc.perform(get("/api/events").param("page", page).param("size", size)
+                        .header("Authorization", customer))
+                .andExpect(status().isBadRequest());
     }
 
     @Test
@@ -271,12 +339,11 @@ class EventApiIntegrationTest {
         String tag = UUID.randomUUID().toString().substring(0, 8);
         String published = createdEventId(organizer, "Jazz Night " + tag, 10);
         publish(organizer, published).andExpect(status().isOk());
-        String draft = createdEventId(organizer, "Jazz Draft " + tag, 10);
+        createdEventId(organizer, "Jazz Draft " + tag, 10);
 
         mockMvc.perform(get("/api/events/public").param("q", tag.toUpperCase()))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$[*].id", hasItem(published)))
-                .andExpect(jsonPath("$[*].id", not(hasItem(draft))));
+                .andExpect(jsonPath("$.content[*].id", contains(published)));
     }
 
     @Test
@@ -288,10 +355,10 @@ class EventApiIntegrationTest {
         mockMvc.perform(get("/api/events/public").param("q", tag)
                         .param("from", STARTS_AT.minus(1, ChronoUnit.DAYS).toString())
                         .param("to", STARTS_AT.plus(1, ChronoUnit.DAYS).toString()))
-                .andExpect(jsonPath("$[*].id", hasItem(id)));
+                .andExpect(jsonPath("$.content[*].id", contains(id)));
         mockMvc.perform(get("/api/events/public").param("q", tag)
                         .param("from", STARTS_AT.plus(1, ChronoUnit.DAYS).toString()))
-                .andExpect(jsonPath("$[*].id", not(hasItem(id))));
+                .andExpect(jsonPath("$.content").isEmpty());
     }
 
     @Test

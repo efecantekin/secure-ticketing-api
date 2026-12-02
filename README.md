@@ -217,11 +217,14 @@ All endpoints are reached through `http://localhost:8080`.
 | `POST /api/events` | ORGANIZER, ADMIN | creates a **draft** owned by the caller |
 | `PUT /api/events/{id}` | owner ORGANIZER, ADMIN | capacity cannot drop below reserved seats (409) |
 | `POST /api/events/{id}/publish` | owner ORGANIZER, ADMIN | one-way; publishing twice gets 409 |
-| `GET /api/events?ownerId=` | authenticated | ADMIN sees all; others see published events plus their own drafts |
-| `GET /api/events/public?from=&to=&q=` | public | published only; ISO-8601 instants; `q` matches title or venue |
+| `GET /api/events?ownerId=&page=&size=` | authenticated | ADMIN sees all; others see published events plus their own drafts; paged |
+| `GET /api/events/public?from=&to=&q=&page=&size=` | public | published only; ISO-8601 instants; `q` matches title or venue; paged |
 | `POST /api/events/{id}/reservations` | CUSTOMER, ADMIN | **`Idempotency-Key` header required**; creates a `PENDING` reservation that holds its seats until `expiresAt` (15 min) |
 | `POST /api/reservations/{id}/confirm` | reservation owner, ADMIN | `PENDING → CONFIRMED` before `expiresAt` (409 afterwards); idempotent |
 | `POST /api/reservations/{id}/cancel` | reservation owner, ADMIN | releases seats; idempotent (seats are released once) |
+
+Paged lists return `{"content": [...], "page": {"size", "number", "totalElements", "totalPages"}}`, ordered by
+start time. `page` starts at 0; `size` is 1-100 (default 20); values out of range get 400.
 
 **OpenAPI / Swagger UI** (each service documents its own endpoints; "Authorize" accepts the bearer token):
 
@@ -322,7 +325,7 @@ never needs a synchronous call to event-service.
 ## Testing
 
 ```bash
-./mvnw clean verify          # 144 tests; JaCoCo reports in <module>/target/site/jacoco/index.html
+./mvnw clean verify          # 151 tests; JaCoCo reports in <module>/target/site/jacoco/index.html
 ```
 
 Line coverage: auth 96%, event 96%, reservation 90%, gateway 70%, **82% overall**. JaCoCo counts each module

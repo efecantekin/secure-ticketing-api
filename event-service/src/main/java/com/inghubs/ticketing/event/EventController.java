@@ -7,6 +7,7 @@ import io.swagger.v3.oas.annotations.Operation;
 import io.swagger.v3.oas.annotations.security.SecurityRequirements;
 import io.swagger.v3.oas.annotations.tags.Tag;
 import jakarta.validation.Valid;
+import org.springframework.data.web.PagedModel;
 import org.springframework.format.annotation.DateTimeFormat;
 import org.springframework.http.HttpStatus;
 import org.springframework.security.access.prepost.PreAuthorize;
@@ -22,7 +23,6 @@ import org.springframework.web.bind.annotation.ResponseStatus;
 import org.springframework.web.bind.annotation.RestController;
 
 import java.time.Instant;
-import java.util.List;
 import java.util.UUID;
 
 @RestController
@@ -32,6 +32,9 @@ public class EventController {
 
     private static final String OWNER_OR_ADMIN =
             "hasRole('ADMIN') or (hasRole('ORGANIZER') and @eventSecurity.isOwner(#id, authentication))";
+
+    private static final String DEFAULT_PAGE_SIZE = "20";
+    private static final String PAGING = "Ordered by start time. Page numbers start at 0; size is 1-100 (default 20).";
 
     private final EventService eventService;
 
@@ -66,19 +69,23 @@ public class EventController {
     }
 
     @GetMapping
-    @Operation(summary = "List events visible to the caller, optionally filtered by owner")
-    public List<EventResponse> listEvents(@RequestParam(required = false) UUID ownerId,
-                                          @AuthenticationPrincipal UserPrincipal principal) {
-        return eventService.listEvents(ownerId, principal);
+    @Operation(summary = "List events visible to the caller, optionally filtered by owner", description = PAGING)
+    public PagedModel<EventResponse> listEvents(@RequestParam(required = false) UUID ownerId,
+                                                @RequestParam(defaultValue = "0") int page,
+                                                @RequestParam(defaultValue = DEFAULT_PAGE_SIZE) int size,
+                                                @AuthenticationPrincipal UserPrincipal principal) {
+        return new PagedModel<>(eventService.listEvents(ownerId, page, size, principal));
     }
 
     @GetMapping("/public")
     @SecurityRequirements
-    @Operation(summary = "Search published events (no authentication required)")
-    public List<EventResponse> getPublicEvents(
+    @Operation(summary = "Search published events (no authentication required)", description = PAGING)
+    public PagedModel<EventResponse> getPublicEvents(
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant from,
             @RequestParam(required = false) @DateTimeFormat(iso = DateTimeFormat.ISO.DATE_TIME) Instant to,
-            @RequestParam(required = false) String q) {
-        return eventService.searchPublicEvents(from, to, q);
+            @RequestParam(required = false) String q,
+            @RequestParam(defaultValue = "0") int page,
+            @RequestParam(defaultValue = DEFAULT_PAGE_SIZE) int size) {
+        return new PagedModel<>(eventService.searchPublicEvents(from, to, q, page, size));
     }
 }
