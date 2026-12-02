@@ -7,7 +7,13 @@ import org.springframework.http.HttpStatus;
 import org.springframework.mock.web.MockHttpServletRequest;
 import org.springframework.web.client.ResourceAccessException;
 
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.time.Duration;
+
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.junit.jupiter.api.Assertions.assertTimeoutPreemptively;
 
 class GatewayProxyControllerTest {
 
@@ -38,5 +44,21 @@ class GatewayProxyControllerTest {
 
         assertThat(response.getStatusCode()).isEqualTo(HttpStatus.SERVICE_UNAVAILABLE);
         assertThat(response.getBody()).containsEntry("status", 503).containsEntry("path", "/api/events");
+    }
+
+    /** The socket accepts connections but never answers, like a hanging service. */
+    @Test
+    void hangingDownstreamServiceIsAbandonedAfterTheReadTimeout() throws Exception {
+        try (ServerSocket hanging = new ServerSocket(0, 50, InetAddress.getLoopbackAddress())) {
+            ServiceRoutes.Target target = new ServiceRoutes.Target(
+                    "http://" + hanging.getInetAddress().getHostAddress() + ":" + hanging.getLocalPort());
+            GatewayProxyController impatient = new GatewayProxyController(
+                    new ServiceRoutes(target, target, target), Duration.ofSeconds(1), Duration.ofMillis(200));
+            MockHttpServletRequest request = new MockHttpServletRequest("GET", "/api/events");
+
+            assertTimeoutPreemptively(Duration.ofSeconds(5), () ->
+                    assertThatThrownBy(() -> impatient.proxyRequest(request, null))
+                            .isInstanceOf(ResourceAccessException.class));
+        }
     }
 }

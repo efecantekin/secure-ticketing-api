@@ -3,11 +3,13 @@ package com.inghubs.ticketing.gateway;
 import jakarta.servlet.http.HttpServletRequest;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
+import org.springframework.http.client.JdkClientHttpRequestFactory;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
@@ -16,6 +18,8 @@ import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
 
 import java.net.URI;
+import java.net.http.HttpClient;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Collections;
 import java.util.Locale;
@@ -27,7 +31,8 @@ import java.util.regex.Pattern;
  * Single entry point: routes {@code /api/**} to the owning service. Authentication is
  * enforced by each service (zero trust), so the gateway only forwards the request. It
  * replaces {@code X-Forwarded-For} with the address it sees, so a client cannot spoof the
- * IP used for rate limiting and audit logs.
+ * IP used for rate limiting and audit logs. Calls are bounded by connect and read timeouts, so
+ * a hanging service cannot hold gateway threads indefinitely.
  */
 @RestController
 public class GatewayProxyController {
@@ -40,13 +45,24 @@ public class GatewayProxyController {
             "proxy-authorization", "te", "trailers", "transfer-encoding", "upgrade", "content-length"
     );
 
+    private static final Duration CONNECT_TIMEOUT = Duration.ofSeconds(2);
+    private static final Duration READ_TIMEOUT = Duration.ofSeconds(10);
+
     private final RestClient restClient;
     private final String authServiceUrl;
     private final String eventServiceUrl;
     private final String reservationServiceUrl;
 
+    @Autowired
     public GatewayProxyController(ServiceRoutes routes) {
-        this.restClient = RestClient.create();
+        this(routes, CONNECT_TIMEOUT, READ_TIMEOUT);
+    }
+
+    GatewayProxyController(ServiceRoutes routes, Duration connectTimeout, Duration readTimeout) {
+        JdkClientHttpRequestFactory requestFactory = new JdkClientHttpRequestFactory(
+                HttpClient.newBuilder().connectTimeout(connectTimeout).build());
+        requestFactory.setReadTimeout(readTimeout);
+        this.restClient = RestClient.builder().requestFactory(requestFactory).build();
         this.authServiceUrl = routes.auth().url();
         this.eventServiceUrl = routes.event().url();
         this.reservationServiceUrl = routes.reservation().url();

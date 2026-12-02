@@ -63,6 +63,15 @@ class ReservationEventConsumerIntegrationTest {
         assertThat(reservedSeats()).isEqualTo(1);
     }
 
+    @Test
+    void unexpectedStatusDoesNotMoveTheCounter() {
+        consumer.onReservationEvent(message(UUID.randomUUID(), 2, "PENDING"));
+        consumer.onReservationEvent(message(UUID.randomUUID(), 5, "UNKNOWN"));
+        consumer.onReservationEvent(message(UUID.randomUUID(), 5, null));
+
+        assertThat(reservedSeats()).isEqualTo(2);
+    }
+
     private int reservedSeats() {
         return projectionRepository.findById(eventId).map(EventSeatProjection::getReservedSeats).orElse(0);
     }

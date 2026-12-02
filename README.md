@@ -111,7 +111,7 @@ flowchart LR
 
 | Module | Responsibility |
 | :--- | :--- |
-| `api-gateway` | Single entry point; routes `/api/**`, sets `X-Forwarded-For`, returns 503 JSON when a service is down. Does **not** authenticate (each service does: zero trust). |
+| `api-gateway` | Single entry point; routes `/api/**`, sets `X-Forwarded-For`, returns 503 JSON when a service is down or does not answer in time (2 s connect, 10 s read). Does **not** authenticate (each service does: zero trust). |
 | `auth-service` | Users, BCrypt hashing, login, JWT issuing, refresh-token rotation, seed data. |
 | `event-service` | Event CRUD, publish, owner/admin rules, public discovery, `availableSeats` read model. |
 | `reservation-service` | Reservations, the oversell-critical section, `Idempotency-Key` handling, confirm and cancel. |
@@ -144,7 +144,7 @@ depend on controllers, and that the shared module never depends on a service.
 | 409 | Business rule (sold out, unpublished, already published, cancelled reservation) or concurrent update |
 | 429 | Rate limit exceeded (`Retry-After` header set) |
 | 500 | Unexpected; logged server-side, no details leaked |
-| 503 | Returned by the gateway when a service is unreachable (same fields, without `validationErrors`) |
+| 503 | Returned by the gateway when a service is unreachable or times out (same fields, without `validationErrors`) |
 
 ---
 
@@ -322,10 +322,10 @@ never needs a synchronous call to event-service.
 ## Testing
 
 ```bash
-./mvnw clean verify          # 142 tests; JaCoCo reports in <module>/target/site/jacoco/index.html
+./mvnw clean verify          # 144 tests; JaCoCo reports in <module>/target/site/jacoco/index.html
 ```
 
-Line coverage: auth 96%, event 96%, reservation 90%, gateway 51%, **81% overall**. JaCoCo counts each module
+Line coverage: auth 96%, event 96%, reservation 90%, gateway 70%, **82% overall**. JaCoCo counts each module
 separately, so shared code exercised only by service tests (error handler, outbox) does not count
 toward `common-core`'s own 59%.
 
@@ -363,6 +363,14 @@ toward `common-core`'s own 59%.
   when services are reached through the gateway, so do not publish these ports outside local development.
 - **One shared HMAC secret.** Simple to operate; an asymmetric key pair (RS256 + JWKS) would let
   services verify tokens without being able to sign them.
+- **No migration tool.** `ddl-auto: update` creates the schema to keep setup to one command. Production
+  needs versioned, reviewed migrations (Flyway or Liquibase).
+- **No circuit breaker.** The gateway bounds slow calls with timeouts only; under production load, add a
+  circuit breaker (Resilience4j) or use Spring Cloud Gateway.
+- **No correlation ID or distributed tracing.** Production would propagate a trace context over HTTP and
+  Kafka headers (Micrometer Tracing / OpenTelemetry).
+- **Tests run on H2**, which the brief asks for. Locking can differ on PostgreSQL, so production CI would
+  also run the concurrency tests on PostgreSQL with Testcontainers.
 
 ---
 

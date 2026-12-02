@@ -13,13 +13,14 @@ import tools.jackson.databind.ObjectMapper;
 /**
  * Keeps the read-side seat counter ({@link EventSeatProjection}) in sync with reservation-service.
  * Idempotent: each {@code reservationId:status} is applied at most once. Unparseable messages
- * are logged and skipped (poison pills); any other failure is rethrown so the Kafka error
- * handler retries it.
+ * (poison pills) and messages with an unexpected status are logged and skipped; any other failure
+ * is rethrown so the Kafka error handler retries it.
  */
 @Component
 public class ReservationEventConsumer {
 
     private static final Logger log = LoggerFactory.getLogger(ReservationEventConsumer.class);
+    private static final String PENDING = "PENDING";
     private static final String CANCELLED = "CANCELLED";
 
     private final EventSeatProjectionRepository projectionRepository;
@@ -48,6 +49,16 @@ public class ReservationEventConsumer {
     }
 
     void apply(ReservationCreatedPayload payload) {
+        int delta;
+        switch (payload.status()) {
+            case PENDING -> delta = payload.seats();
+            case CANCELLED -> delta = -payload.seats();
+            case null, default -> {
+                log.warn("Ignoring reservation {} with unexpected status {}", payload.reservationId(), payload.status());
+                return;
+            }
+        }
+
         String messageId = ProcessedReservationMessage.idFor(payload.reservationId(), payload.status());
         if (processedRepository.existsById(messageId)) {
             log.debug("Duplicate reservation message {} ignored", messageId);
@@ -56,7 +67,6 @@ public class ReservationEventConsumer {
 
         EventSeatProjection projection = projectionRepository.findById(payload.eventId())
                 .orElseGet(() -> new EventSeatProjection(payload.eventId(), 0));
-        int delta = CANCELLED.equalsIgnoreCase(payload.status()) ? -payload.seats() : payload.seats();
         projection.addReservedSeats(delta);
 
         projectionRepository.save(projection);
