@@ -24,8 +24,8 @@ process crashes between the two, the services diverge permanently.
    - `EventLifecycleConsumer` applies full-state upserts, so redelivery is harmless.
    - `ReservationEventConsumer` records `reservationId:status` in `processed_reservation_messages`
      in the same transaction as the counter update, and skips a message it has already applied.
-   - Unparseable messages are logged and skipped (poison pills); other failures are rethrown so the
-     Kafka error handler retries them.
+   - Unparseable messages (poison pills) and messages with an unexpected status are logged and
+     skipped; other failures are rethrown so the Kafka error handler retries them.
 4. Producer uses `acks=all` and `enable.idempotence=true`.
 
 ## Alternatives considered

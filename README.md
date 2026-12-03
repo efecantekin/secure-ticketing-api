@@ -355,6 +355,7 @@ toward `common-core`'s own 59%.
 | [004](docs/adr/004-distributed-idempotency.md) | Idempotency-Key semantics |
 | [005](docs/adr/005-security-rate-limiting-audit.md) | Stateless JWT, rate limiting and audit logging |
 | [006](docs/adr/006-reservation-hold-expiry.md) | PENDING reservations are time-limited holds |
+| [007](docs/adr/007-offset-pagination-event-lists.md) | Offset pagination with a fixed order for event lists |
 
 ### Known trade-offs
 

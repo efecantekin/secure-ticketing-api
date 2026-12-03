@@ -34,6 +34,8 @@ authenticated and authorized.
 - Reservations scale independently of catalog and auth.
 - Cross-service data becomes eventually consistent (ADR-002). Reservation-service validates against
   its own projection, so booking never needs a synchronous call to event-service.
+- A slow service must not tie up the gateway: calls have a 2 s connect and 10 s read timeout, and a
+  service that is down or does not answer in time gets 503.
 - More moving parts (Kafka, 4 JVMs). Docker Compose, health checks and H2 defaults for local runs keep
   this manageable.
 - ArchUnit tests enforce that `common-core` never depends on a service.
